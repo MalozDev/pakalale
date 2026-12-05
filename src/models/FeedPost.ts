@@ -1,4 +1,6 @@
-import mongoose, { Schema, Document, Model } from "mongoose";export interface IFeedComment {
+import mongoose, { Schema, Document, Model } from "mongoose";
+
+export interface IFeedComment {
   _id?: mongoose.Types.ObjectId;
   authorId: mongoose.Types.ObjectId;
   authorName: string;
@@ -32,7 +34,7 @@ export interface IFeedPost extends Document {
     price: number;
     originalPrice?: number;
     discount?: number;
-          image: string;
+    image: string;
     shopId: mongoose.Types.ObjectId;
   };
   createdAt: Date;
@@ -84,11 +86,42 @@ FeedPostSchema.index({ authorId: 1 });
 FeedPostSchema.index({ postType: 1, createdAt: -1 });
 FeedPostSchema.index({ locationId: 1, createdAt: -1 });
 FeedPostSchema.index({ rankScore: -1 });
+
+export type LocationCategory =
+  | "University"
+  | "Campus"
+  | "Town"
+  | "Shopping Area"
+  | "Market"
+  | "District"
+  | "Province"
+  | "Country"
+  | "Area";
+
+export type LocationStatus = "active" | "coming_soon" | "inactive";
+
 export interface ILocation extends Document {
   _id: mongoose.Types.ObjectId;
   name: string;
   slug: string;
   description: string;
+  category?: LocationCategory;
+  locationType?: "country" | "province" | "district" | "town" | "area" | "campus";
+  parentLocationId?: mongoose.Types.ObjectId | null;
+  hierarchy?: {
+    country?: string;
+    province?: string;
+    district?: string;
+    town?: string;
+    area?: string;
+  };
+  status?: LocationStatus;
+  launchedAt?: Date;
+  boundaries?: {
+    radiusKm?: number;
+    boundsLabel?: string;
+    polygon?: Array<{ lat: number; lng: number }>;
+  };
   image: string;
   shopCount: number;
   userCount: number;
@@ -100,6 +133,8 @@ export interface ILocation extends Document {
     lat: number;
     lng: number;
   };
+  createdAt?: Date;
+  updatedAt?: Date;
 }
 
 const LocationSchema = new Schema<ILocation>(
@@ -107,6 +142,35 @@ const LocationSchema = new Schema<ILocation>(
     name: { type: String, required: true },
     slug: { type: String, required: true, unique: true },
     description: { type: String, required: true },
+    category: {
+      type: String,
+      enum: ["University", "Campus", "Town", "Shopping Area", "Market", "District", "Province", "Country", "Area"],
+      default: "Market",
+    },
+    locationType: {
+      type: String,
+      enum: ["country", "province", "district", "town", "area", "campus"],
+      default: "area",
+    },
+    parentLocationId: { type: Schema.Types.ObjectId, ref: "Location", default: null },
+    hierarchy: {
+      country: { type: String, default: "Zambia" },
+      province: { type: String },
+      district: { type: String },
+      town: { type: String },
+      area: { type: String },
+    },
+    status: {
+      type: String,
+      enum: ["active", "coming_soon", "inactive"],
+      default: "active",
+    },
+    launchedAt: { type: Date },
+    boundaries: {
+      radiusKm: { type: Number },
+      boundsLabel: { type: String },
+      polygon: [{ lat: { type: Number }, lng: { type: Number } }],
+    },
     image: { type: String, default: "" },
     shopCount: { type: Number, default: 0 },
     userCount: { type: Number, default: 0 },
@@ -130,4 +194,3 @@ const Location: Model<ILocation> =
   mongoose.models.Location || mongoose.model<ILocation>("Location", LocationSchema);
 
 export { FeedPost, Location };
-

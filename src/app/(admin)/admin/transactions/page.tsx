@@ -1,0 +1,390 @@
+"use client";
+
+import { useState, useEffect, useCallback } from "react";
+import toast from "react-hot-toast";
+import {
+  Receipt,
+  Search,
+  Loader2,
+  Download,
+  CheckCircle,
+  Clock,
+  XCircle,
+  RotateCcw,
+  X,
+} from "lucide-react";
+import { Card, CardContent } from "@/components/ui/card";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Badge } from "@/components/ui/badge";
+import { Textarea } from "@/components/ui/textarea";
+import { useAuthStore } from "@/store/authStore";
+import { hasAdminPermission } from "@/lib/adminPermissions";
+import { formatTimeAgo } from "@/lib/formatTime";
+
+interface TransactionRow {
+  id: string;
+  reference: string;
+  buyerId: string;
+  buyerName: string;
+  buyerEmail: string;
+  buyerPhone: string;
+  shopId: string;
+  shopName: string;
+  shopLocation: string;
+  items: Array<{ productId: string; productName: string; quantity: number; price: number }>;
+  itemSummary: string;
+  subtotal: number;
+  deliveryFee: number;
+  amount: number;
+  commission: number;
+  shopPayout: number;
+  paymentMethod: string;
+  status: "successful" | "pending" | "failed" | "refunded";
+  orderStatus: string;
+  escrowStatus: string;
+  deliveryMethod: string;
+  deliveryAddress: string;
+  adminNotes: string;
+  createdAt: string;
+}
+
+interface Summary {
+  totalValue: number;
+  totalCount: number;
+  successfulCount: number;
+  pendingCount: number;
+  failedCount: number;
+  refundedCount: number;
+}
+
+export default function AdminTransactionsPage() {
+  const { user } = useAuthStore();
+  const canWrite = hasAdminPermission(user?.adminRole, "transactions:write");
+  const [transactions, setTransactions] = useState<TransactionRow[]>([]);
+  const [summary, setSummary] = useState<Summary | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState("all");
+  const [paymentFilter, setPaymentFilter] = useState("all");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const [selected, setSelected] = useState<TransactionRow | null>(null);
+  const [note, setNote] = useState("");
+  const [acting, setActing] = useState(false);
+  const [reloadTick, setReloadTick] = useState(0);
+
+  const buildParams = useCallback(() => {
+    const params = new URLSearchParams({ page: String(page), limit: "20" });
+    if (search) params.set("search", search);
+    if (statusFilter !== "all") params.set("status", statusFilter);
+    if (paymentFilter !== "all") params.set("paymentMethod", paymentFilter);
+    if (dateFrom) params.set("dateFrom", dateFrom);
+    if (dateTo) params.set("dateTo", dateTo);
+    return params;
+  }, [page, search, statusFilter, paymentFilter, dateFrom, dateTo]);
+
+  useEffect(() => {
+    let active = true;
+    fetch(`/api/admin/transactions?${buildParams()}`)
+      .then((res) => {
+        if (!res.ok) throw new Error("Failed to load");
+        return res.json();
+      })
+      .then((data) => {
+        if (!active) return;
+        setTransactions(data.transactions || []);
+        setSummary(data.summary || null);
+        setTotalPages(data.totalPages || 1);
+      })
+      .catch(() => {
+        if (active) toast.error("Failed to fetch transactions");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [buildParams, reloadTick]);
+
+  const handleAction = async (orderId: string, action: "refund" | "release_escrow" | "add_note") => {
+    setActing(true);
+    try {
+      const res = await fetch("/api/admin/transactions", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ orderId, action, note }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Update failed");
+      toast.success("Transaction updated");
+      setSelected(null);
+      setNote("");
+      setReloadTick((t) => t + 1);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to update transaction");
+    } finally {
+      setActing(false);
+    }
+  };
+
+  const exportCsv = () => {
+    const params = buildParams();
+    params.set("format", "csv");
+    window.open(`/api/admin/transactions?${params.toString()}`, "_blank");
+  };
+
+  const statusBadge = (status: TransactionRow["status"]) => {
+    switch (status) {
+      case "successful":
+        return "bg-emerald-500/10 text-emerald-600";
+      case "pending":
+        return "bg-orange-500/10 text-orange-600";
+      case "failed":
+        return "bg-destructive/10 text-destructive";
+      case "refunded":
+        return "bg-purple-500/10 text-purple-600";
+    }
+  };
+
+  return (
+    <div className="p-4 sm:p-6 space-y-5 max-w-7xl mx-auto">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-bold flex items-center gap-2">
+            <Receipt className="h-5 w-5 text-brand" />
+            Transactions
+          </h1>
+          <p className="text-xs text-muted-foreground">
+            Monitor, investigate, and manage platform payments, escrow holds, and refunds
+          </p>
+        </div>
+        <Button size="sm" variant="outline" onClick={exportCsv}>
+          <Download className="h-3.5 w-3.5 mr-1.5" />
+          Export CSV
+        </Button>
+      </div>
+
+      {/* Summary KPIs */}
+      {summary && (
+        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+          <Card><CardContent className="p-3"><p className="text-[11px] text-muted-foreground">Total Value</p><p className="text-lg font-bold">K{summary.totalValue.toLocaleString()}</p></CardContent></Card>
+          <Card><CardContent className="p-3"><p className="text-[11px] text-muted-foreground flex items-center gap-1"><CheckCircle className="h-3 w-3 text-emerald-500" /> Successful</p><p className="text-lg font-bold text-emerald-600">{summary.successfulCount}</p></CardContent></Card>
+          <Card><CardContent className="p-3"><p className="text-[11px] text-muted-foreground flex items-center gap-1"><Clock className="h-3 w-3 text-orange-500" /> Pending</p><p className="text-lg font-bold text-orange-600">{summary.pendingCount}</p></CardContent></Card>
+          <Card><CardContent className="p-3"><p className="text-[11px] text-muted-foreground flex items-center gap-1"><XCircle className="h-3 w-3 text-destructive" /> Failed</p><p className="text-lg font-bold text-destructive">{summary.failedCount}</p></CardContent></Card>
+          <Card><CardContent className="p-3"><p className="text-[11px] text-muted-foreground flex items-center gap-1"><RotateCcw className="h-3 w-3 text-purple-500" /> Refunded</p><p className="text-lg font-bold text-purple-600">{summary.refundedCount}</p></CardContent></Card>
+        </div>
+      )}
+
+      {/* Search & Filters */}
+      <Card>
+        <CardContent className="p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+          <div className="relative lg:col-span-2">
+            <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+            <Input
+              placeholder="Search ID, reference, buyer, or shop..."
+              value={search}
+              onChange={(e) => { setSearch(e.target.value); setPage(1); }}
+              className="pl-9"
+            />
+          </div>
+          <select
+            value={statusFilter}
+            onChange={(e) => { setStatusFilter(e.target.value); setPage(1); }}
+            className="h-9 rounded-md border border-input bg-background px-3 text-xs"
+          >
+            <option value="all">All Statuses</option>
+            <option value="successful">Successful</option>
+            <option value="pending">Pending</option>
+            <option value="failed">Failed</option>
+            <option value="refunded">Refunded</option>
+          </select>
+          <select
+            value={paymentFilter}
+            onChange={(e) => { setPaymentFilter(e.target.value); setPage(1); }}
+            className="h-9 rounded-md border border-input bg-background px-3 text-xs"
+          >
+            <option value="all">All Payment Methods</option>
+            <option value="airtel_money">Airtel Money</option>
+            <option value="cash">Cash</option>
+          </select>
+          <div className="flex gap-1.5">
+            <Input
+              type="date"
+              value={dateFrom}
+              onChange={(e) => { setDateFrom(e.target.value); setPage(1); }}
+              className="text-xs"
+              aria-label="From date"
+            />
+            <Input
+              type="date"
+              value={dateTo}
+              onChange={(e) => { setDateTo(e.target.value); setPage(1); }}
+              className="text-xs"
+              aria-label="To date"
+            />
+          </div>
+        </CardContent>
+      </Card>
+
+      {/* Transactions List */}
+      {loading ? (
+        <div className="flex items-center justify-center py-12">
+          <Loader2 className="h-6 w-6 animate-spin text-brand" />
+        </div>
+      ) : transactions.length === 0 ? (
+        <div className="text-center py-12 text-muted-foreground">
+          <Receipt className="h-10 w-10 mx-auto mb-3 opacity-40" />
+          <p className="text-sm font-medium">No transactions match the current filters</p>
+        </div>
+      ) : (
+        <div className="space-y-2">
+          {transactions.map((tx) => (
+            <Card
+              key={tx.id}
+              className="cursor-pointer hover:border-primary/30 transition-colors"
+              onClick={() => { setSelected(tx); setNote(tx.adminNotes || ""); }}
+            >
+              <CardContent className="p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="font-mono text-xs font-semibold">{tx.reference}</span>
+                    <Badge variant="secondary" className={`text-[9px] capitalize ${statusBadge(tx.status)}`}>
+                      {tx.status}
+                    </Badge>
+                    <Badge variant="outline" className="text-[9px] capitalize">
+                      {tx.paymentMethod.replace("_", " ")}
+                    </Badge>
+                  </div>
+                  <p className="text-xs font-medium truncate">
+                    {tx.buyerName} → {tx.shopName}
+                  </p>
+                  <p className="text-[10px] text-muted-foreground truncate">
+                    {tx.itemSummary || "Order items"} · {formatTimeAgo(tx.createdAt)}
+                  </p>
+                </div>
+                <div className="sm:text-right shrink-0">
+                  <p className="text-sm font-bold">K{tx.amount.toLocaleString()}</p>
+                  <p className="text-[10px] text-muted-foreground">
+                    Commission: K{tx.commission.toLocaleString()} · Escrow: {tx.escrowStatus}
+                  </p>
+                </div>
+              </CardContent>
+            </Card>
+          ))}
+        </div>
+      )}
+
+      {totalPages > 1 && (
+        <div className="flex items-center justify-center gap-2">
+          <Button variant="outline" size="sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>
+            Previous
+          </Button>
+          <span className="text-xs text-muted-foreground">Page {page} of {totalPages}</span>
+          <Button variant="outline" size="sm" disabled={page >= totalPages} onClick={() => setPage((p) => p + 1)}>
+            Next
+          </Button>
+        </div>
+      )}
+
+      {/* Detail & Investigation Modal */}
+      {selected && (
+        <div className="fixed inset-0 z-50 bg-black/50 flex items-end sm:items-center justify-center p-0 sm:p-4" onClick={() => setSelected(null)}>
+          <div className="bg-card rounded-t-xl sm:rounded-xl w-full sm:max-w-lg max-h-[90vh] overflow-y-auto p-5 space-y-4" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="font-bold text-base font-mono">{selected.reference}</h2>
+                <p className="text-[11px] text-muted-foreground">ID: {selected.id}</p>
+              </div>
+              <button onClick={() => setSelected(null)} className="p-1 rounded hover:bg-muted">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2.5 text-xs">
+              <div className="p-2.5 rounded-lg bg-muted/50">
+                <p className="text-[10px] text-muted-foreground">Buyer</p>
+                <p className="font-semibold">{selected.buyerName}</p>
+                <p className="text-[10px] text-muted-foreground truncate">{selected.buyerEmail}</p>
+              </div>
+              <div className="p-2.5 rounded-lg bg-muted/50">
+                <p className="text-[10px] text-muted-foreground">Seller / Shop</p>
+                <p className="font-semibold">{selected.shopName}</p>
+                <p className="text-[10px] text-muted-foreground">{selected.shopLocation || "No location"}</p>
+              </div>
+              <div className="p-2.5 rounded-lg bg-muted/50">
+                <p className="text-[10px] text-muted-foreground">Payment</p>
+                <p className="font-semibold capitalize">{selected.paymentMethod.replace("_", " ")}</p>
+                <p className="text-[10px] text-muted-foreground">Escrow: {selected.escrowStatus}</p>
+              </div>
+              <div className="p-2.5 rounded-lg bg-muted/50">
+                <p className="text-[10px] text-muted-foreground">Breakdown</p>
+                <p className="font-semibold">Total: K{selected.amount.toLocaleString()}</p>
+                <p className="text-[10px] text-muted-foreground">
+                  Fee: K{selected.commission} · Payout: K{selected.shopPayout}
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <p className="text-xs font-semibold">Line Items</p>
+              <div className="rounded-lg border border-border divide-y divide-border">
+                {selected.items.map((item, i) => (
+                  <div key={i} className="px-3 py-2 flex items-center justify-between text-xs">
+                    <span>{item.productName} × {item.quantity}</span>
+                    <span className="font-medium">K{(item.price * item.quantity).toLocaleString()}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {canWrite && (
+              <div className="space-y-2.5 pt-2 border-t border-border">
+                <Textarea
+                  placeholder="Investigation note or refund reason..."
+                  value={note}
+                  onChange={(e) => setNote(e.target.value)}
+                  rows={2}
+                  className="text-xs resize-none"
+                />
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={acting}
+                    onClick={() => handleAction(selected.id, "add_note")}
+                  >
+                    Save Note
+                  </Button>
+                  {selected.status === "pending" && (
+                    <Button
+                      size="sm"
+                      className="bg-emerald-600 text-white hover:bg-emerald-700"
+                      disabled={acting}
+                      onClick={() => handleAction(selected.id, "release_escrow")}
+                    >
+                      Mark Settled / Release Escrow
+                    </Button>
+                  )}
+                  {selected.status !== "refunded" && (
+                    <Button
+                      size="sm"
+                      variant="destructive"
+                      disabled={acting}
+                      onClick={() => handleAction(selected.id, "refund")}
+                    >
+                      Issue Refund &amp; Cancel
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,12 +1,22 @@
 import mongoose, { Schema, Document, Model } from "mongoose";
 
+export interface IShopVerificationHistoryEntry {
+  action: "submitted" | "verified" | "rejected" | "info_requested" | "suspended" | "reinstated";
+  note?: string;
+  adminId?: mongoose.Types.ObjectId;
+  adminName?: string;
+  timestamp: Date;
+}
+
 export interface IShop extends Document {
   _id: mongoose.Types.ObjectId;
   name: string;
   description: string;
   ownerId: mongoose.Types.ObjectId;
   locationId?: string;
-  status: "pending" | "verified" | "rejected";
+  physicalAddress?: string;
+  businessRegistrationNumber?: string;
+  status: "pending" | "verified" | "rejected" | "suspended";
   contact: {
     phone: string;
     email: string;
@@ -38,8 +48,13 @@ export interface IShop extends Document {
     other?: string[];
   };
   verificationNotes?: string;
+  infoRequestMessage?: string;
+  infoRequestedAt?: Date;
   verifiedAt?: Date;
   rejectedReason?: string;
+  suspendedAt?: Date;
+  suspendedReason?: string;
+  verificationHistory?: IShopVerificationHistoryEntry[];
   createdAt: Date;
   updatedAt: Date;
 }
@@ -50,7 +65,13 @@ const ShopSchema = new Schema<IShop>(
     description: { type: String, required: true },
     ownerId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     locationId: { type: String },
-    status: { type: String, enum: ["pending", "verified", "rejected"], default: "pending" },
+    physicalAddress: { type: String, trim: true },
+    businessRegistrationNumber: { type: String, trim: true },
+    status: {
+      type: String,
+      enum: ["pending", "verified", "rejected", "suspended"],
+      default: "pending",
+    },
     contact: {
       phone: { type: String, default: "" },
       email: { type: String, default: "" },
@@ -81,8 +102,25 @@ const ShopSchema = new Schema<IShop>(
       other: [{ type: String }],
     },
     verificationNotes: { type: String },
+    infoRequestMessage: { type: String },
+    infoRequestedAt: { type: Date },
     verifiedAt: { type: Date },
     rejectedReason: { type: String },
+    suspendedAt: { type: Date },
+    suspendedReason: { type: String },
+    verificationHistory: [
+      {
+        action: {
+          type: String,
+          enum: ["submitted", "verified", "rejected", "info_requested", "suspended", "reinstated"],
+          required: true,
+        },
+        note: { type: String },
+        adminId: { type: Schema.Types.ObjectId, ref: "User" },
+        adminName: { type: String },
+        timestamp: { type: Date, default: Date.now },
+      },
+    ],
   },
   { timestamps: true }
 );

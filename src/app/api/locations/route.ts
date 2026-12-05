@@ -187,7 +187,7 @@ export async function GET(request: NextRequest) {
     }
 
     const search = searchParams.get("search");
-    const query: Record<string, unknown> = {};
+    const query: Record<string, unknown> = { status: { $ne: "inactive" } };
     if (search) {
       query.$or = [
         { name: { $regex: search, $options: "i" } },

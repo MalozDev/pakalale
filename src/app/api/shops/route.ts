@@ -17,6 +17,34 @@ function toStr(val: unknown): string {
   return String(val);
 }
 
+function hasVerificationDocuments(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const documents = value as Record<string, unknown>;
+  const knownDocuments = ["businessLicense", "taxCertificate", "nationalId"];
+  return (
+    knownDocuments.some(
+      (key) => typeof documents[key] === "string" && documents[key].trim().length > 0
+    ) ||
+    (Array.isArray(documents.other) &&
+      documents.other.some((document) => typeof document === "string" && document.trim().length > 0))
+  );
+}
+
+function emptyVerificationDocumentsFilter(): Record<string, unknown> {
+  return {
+    $and: [
+      ...["businessLicense", "taxCertificate", "nationalId"].map((key) => ({
+        [`verificationDocuments.${key}`]: { $in: [null, ""] },
+      })),
+      {
+        "verificationDocuments.other": {
+          $not: { $elemMatch: { $nin: ["", null] } },
+        },
+      },
+    ],
+  };
+}
+
 export async function GET(request: NextRequest) {
   try {
     await connectToDatabase();
@@ -71,7 +99,7 @@ export async function GET(request: NextRequest) {
 
       // Try finding by _id first, then by ownerId (shop settings passes userId)
       const shopFields =
-        "name description ownerId locationId status contact hours coverImage profileImage images specialties rating totalReviews totalViews coordinates verificationDocuments verificationNotes rejectedReason verifiedAt createdAt updatedAt";
+        "name description ownerId locationId physicalAddress businessRegistrationNumber status contact hours coverImage profileImage images specialties rating totalReviews totalViews coordinates verificationDocuments verificationNotes infoRequestMessage infoRequestedAt rejectedReason verifiedAt verificationHistory createdAt updatedAt";
       let shop = await Shop.findById(id).select(shopFields).lean();
       if (!shop) {
         shop = await Shop.findOne({ ownerId: id }).select(shopFields).lean();
@@ -102,6 +130,8 @@ export async function GET(request: NextRequest) {
             ? { id: toStr(owner._id), firstName: owner.firstName, lastName: owner.lastName, email: owner.email, avatar: owner.avatar }
             : { id: toStr(shop.ownerId) },
           locationId: shop.locationId,
+          physicalAddress: shop.physicalAddress,
+          businessRegistrationNumber: shop.businessRegistrationNumber,
           coordinates: shop.coordinates,
           status: shop.status,
           contact: shop.contact,
@@ -115,7 +145,10 @@ export async function GET(request: NextRequest) {
           totalViews: shop.totalViews,
           verificationDocuments: canSeeVerification ? shop.verificationDocuments : undefined,
           verificationNotes: canSeeVerification ? shop.verificationNotes : undefined,
+          infoRequestMessage: canSeeVerification ? shop.infoRequestMessage : undefined,
+          infoRequestedAt: canSeeVerification ? shop.infoRequestedAt : undefined,
           rejectedReason: canSeeVerification ? shop.rejectedReason : undefined,
+          verificationHistory: canSeeVerification ? shop.verificationHistory : undefined,
           verifiedAt: shop.verifiedAt,
           productCount,
           createdAt: shop.createdAt,
@@ -279,11 +312,75 @@ export async function PUT(request: NextRequest) {
       if (shopOwnerId !== session.id) {
         return NextResponse.json({ error: "You can only update your own shop" }, { status: 403 });
       }
+
+      const protectedFields = ["status", "verifiedAt", "verificationNotes", "rejectedReason"];
+      if (protectedFields.some((field) => Object.prototype.hasOwnProperty.call(updateData, field))) {
+        return NextResponse.json(
+          { error: "Only an administrator can change verification status or notes" },
+          { status: 403 }
+        );
+      }
+    }
+
+    let resubmittingVerification = false;
+    const respondingToInfoRequest = Boolean(shop.infoRequestedAt);
+    if (session.role !== "admin" && updateData.verificationDocuments !== undefined) {
+      if (shop.status === "verified") {
+        return NextResponse.json({ error: "A verified shop cannot change its documents" }, { status: 409 });
+      }
+      if (!hasVerificationDocuments(updateData.verificationDocuments)) {
+        return NextResponse.json({ error: "Upload at least one verification document" }, { status: 400 });
+      }
+      if (
+        shop.status === "pending" &&
+        !respondingToInfoRequest &&
+        hasVerificationDocuments(shop.verificationDocuments)
+      ) {
+        return NextResponse.json({ error: "Your documents are already under review" }, { status: 409 });
+      }
+      resubmittingVerification = shop.status === "rejected";
     }
 
     // Update using the actual shop _id
-    const updatedShop = await Shop.findByIdAndUpdate(shop._id, updateData, { new: true }).lean();
+    const isVerificationSubmission =
+      session.role !== "admin" && updateData.verificationDocuments !== undefined;
+    const submissionHistoryEntry = {
+      action: "submitted" as const,
+      note: respondingToInfoRequest
+        ? "Submitted updated documents after information request"
+        : resubmittingVerification
+        ? "Resubmitted verification documents"
+        : "Submitted verification documents",
+      timestamp: new Date(),
+    };
+    const update = resubmittingVerification || respondingToInfoRequest
+      ? {
+          $set: { ...updateData, status: "pending" },
+          $unset: { rejectedReason: 1, verifiedAt: 1, infoRequestedAt: 1, infoRequestMessage: 1 },
+          ...(isVerificationSubmission ? { $push: { verificationHistory: submissionHistoryEntry } } : {}),
+        }
+      : isVerificationSubmission
+      ? {
+          $set: updateData,
+          $push: { verificationHistory: submissionHistoryEntry },
+        }
+      : updateData;
+    const updateFilter: Record<string, unknown> = { _id: shop._id };
+    if (isVerificationSubmission) {
+      updateFilter.status = resubmittingVerification ? "rejected" : "pending";
+      if (!resubmittingVerification && !respondingToInfoRequest) {
+        Object.assign(updateFilter, emptyVerificationDocumentsFilter());
+      }
+    }
+
+    const updatedShop = await Shop.findOneAndUpdate(updateFilter, update, { new: true }).lean();
     if (!updatedShop) {
+      if (isVerificationSubmission) {
+        return NextResponse.json(
+          { error: "Your documents are already under review" },
+          { status: 409 }
+        );
+      }
       return NextResponse.json({ error: "Failed to update shop" }, { status: 500 });
     }
 

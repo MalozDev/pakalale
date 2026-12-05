@@ -25,8 +25,11 @@ export async function POST(request: NextRequest) {
 
     // Determine the correct resource type. The client usually sends "auto", so
     // the file's MIME type has to be inspected before the size limit is applied.
-    let detectedType: "image" | "video" | "audio" | "auto" = "auto";
-    if (resourceType === "video" || file.type.startsWith("video/")) {
+    const isPdf = file.type.toLowerCase() === "application/pdf" || /\.pdf$/i.test(file.name);
+    let detectedType: "image" | "video" | "audio" | "raw" | "auto" = "auto";
+    if (isPdf) {
+      detectedType = "raw";
+    } else if (resourceType === "video" || file.type.startsWith("video/")) {
       detectedType = "video";
     } else if (resourceType === "audio" || file.type.startsWith("audio/")) {
       detectedType = "audio";
@@ -48,7 +51,13 @@ export async function POST(request: NextRequest) {
     const buffer = Buffer.from(arrayBuffer);
 
     // Subfolder based on type
-    const subFolder = `${folder}/${detectedType === "auto" ? "misc" : detectedType}s`;
+    const uploadCategory =
+      detectedType === "auto"
+        ? "misc"
+        : detectedType === "raw"
+        ? "documents"
+        : `${detectedType}s`;
+    const subFolder = `${folder}/${uploadCategory}`;
 
     // Apply transformations based on type
     let transformation: Record<string, unknown> | undefined;
@@ -61,13 +70,15 @@ export async function POST(request: NextRequest) {
 
     // Cloudinary only supports "image", "video", and "raw" resource types.
     // Audio files must be uploaded as "video".
-    const cloudinaryType: "image" | "video" | "auto" = detectedType === "audio" ? "video" : detectedType;
+    const cloudinaryType: "image" | "video" | "raw" | "auto" =
+      detectedType === "audio" ? "video" : detectedType;
 
     const result = await uploadToCloudinary(buffer, {
       folder: subFolder,
       resourceType: cloudinaryType,
       transformation,
       filename: file.name,
+      mimeType: file.type,
     });
 
     return NextResponse.json({

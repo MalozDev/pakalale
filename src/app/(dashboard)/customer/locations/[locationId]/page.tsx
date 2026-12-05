@@ -103,6 +103,20 @@ export default function LocationDetailPage() {
     }
   }, [initialProductId, allShops]);
 
+  // Track privacy-conscious location browsing context (never assumes physical visit)
+  useEffect(() => {
+    if (!locationId) return;
+    fetch("/api/locations/activity", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        locationSlug: locationId,
+        activityType: "location_visit",
+        presenceType: "browsing_context",
+      }),
+    }).catch(() => {});
+  }, [locationId]);
+
   // Track shop view
   useEffect(() => {
     if (selectedShop) {

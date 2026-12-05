@@ -41,7 +41,7 @@ export default function GuestAccountPrompt({
           <img
             src="/logo.png"
             alt="Pakalale Market"
-            className="h-9 w-auto rounded-md bg-white px-1.5 py-1"
+            className="h-9 w-auto object-contain shrink-0 rounded-md bg-white px-1.5 py-1"
           />
           <DialogTitle className="mt-4 text-xl font-bold leading-snug">
             Create an account to check out

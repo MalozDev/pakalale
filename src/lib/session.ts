@@ -43,7 +43,7 @@ export function clearSessionCookie(request: NextRequest, response: NextResponse)
 
 /**
  * The verified caller, or null. The role comes from the database so a deleted
- * account or a changed role takes effect immediately.
+ * account, suspended user, or a changed role takes effect immediately.
  */
 export async function getSessionUserFromToken(token?: string): Promise<SessionUser | null> {
   if (!token) return null;
@@ -57,8 +57,9 @@ export async function getSessionUserFromToken(token?: string): Promise<SessionUs
   if (!userId) return null;
 
   await connectToDatabase();
-  const user = await User.findById(userId).select("role").lean();
-  return user ? { id: userId, role: user.role } : null;
+  const user = await User.findById(userId).select("role status").lean();
+  if (!user || user.status === "suspended") return null;
+  return { id: userId, role: user.role };
 }
 
 export async function getSessionUser(request: NextRequest): Promise<SessionUser | null> {

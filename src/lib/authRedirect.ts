@@ -11,7 +11,7 @@ export function homeForRole(role?: string) {
  * would reject all of them.
  */
 const NOT_A_DESTINATION = ["", "/"];
-const NOT_A_DESTINATION_PREFIXES = ["/login", "/signup", "/forgot-password", "/reset-password", "/verify-email", "/google-done", "/api/"];
+const NOT_A_DESTINATION_PREFIXES = ["/login", "/signup", "/forgot-password", "/reset-password", "/verify-email", "/google-done", "/chickenpoop", "/api/"];
 
 /** Only same-site paths, so a crafted ?next= cannot send people off-site. */
 export function safeNextPath(value: string | null | undefined) {

@@ -1,5 +1,11 @@
 import mongoose, { Schema, Document, Model } from "mongoose";
 
+export type AdminSubRole =
+  | "super_admin"
+  | "finance_admin"
+  | "verification_officer"
+  | "support_admin";
+
 export interface IUser extends Document {
   _id: mongoose.Types.ObjectId;
   email: string;
@@ -10,6 +16,10 @@ export interface IUser extends Document {
   lastName: string;
   avatar?: string;
   role: "customer" | "shop_owner" | "admin";
+  adminRole?: AdminSubRole;
+  status?: "active" | "suspended";
+  suspendedAt?: Date;
+  suspendedReason?: string;
   isVerified: boolean;
   emailVerified?: boolean;
   emailVerificationTokenHash?: string;
@@ -36,6 +46,13 @@ const UserSchema = new Schema<IUser>(
     lastName: { type: String, trim: true, default: "" },
     avatar: { type: String },
     role: { type: String, enum: ["customer", "shop_owner", "admin"], default: "customer" },
+    adminRole: {
+      type: String,
+      enum: ["super_admin", "finance_admin", "verification_officer", "support_admin"],
+    },
+    status: { type: String, enum: ["active", "suspended"], default: "active" },
+    suspendedAt: { type: Date },
+    suspendedReason: { type: String },
     isVerified: { type: Boolean, default: false },
     emailVerified: { type: Boolean },
     emailVerificationTokenHash: { type: String, select: false, index: { sparse: true } },

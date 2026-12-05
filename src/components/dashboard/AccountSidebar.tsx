@@ -134,10 +134,10 @@ export default function AccountSidebar({ variant }: { variant: "shop" | "custome
         <Image
           src="/logo.png"
           alt="Pakalale Market"
-          width={320}
-          height={112}
+          width={1536}
+          height={1024}
           priority
-          className="h-8 w-auto"
+          className="h-8 w-auto object-contain shrink-0"
         />
       </div>
 

@@ -88,6 +88,11 @@ export interface IOrder extends Document {
   deliveryMethod?: OrderDeliveryMethod;
   deliveryFee?: number;
   paymentMethod?: OrderPaymentMethod | string;
+  paymentStatus?: "paid" | "pending" | "failed" | "refunded";
+  commissionAmount?: number;
+  commissionRate?: number;
+  locationSlug?: string;
+  adminNotes?: string;
   customerPhone?: string;
   deliveryAddress?: string;
   notes?: string;
@@ -144,6 +149,11 @@ const OrderSchema = new Schema<IOrder>(
     customerPhone: { type: String, trim: true },
     deliveryAddress: { type: String, trim: true },
     paymentMethod: { type: String, default: "Cash" },
+    paymentStatus: { type: String, enum: ["paid", "pending", "failed", "refunded"] },
+    commissionAmount: { type: Number, min: 0 },
+    commissionRate: { type: Number, min: 0 },
+    locationSlug: { type: String },
+    adminNotes: { type: String },
     notes: { type: String },
     deliveryAgent: {
       name: { type: String, trim: true },

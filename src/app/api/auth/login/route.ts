@@ -26,6 +26,13 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Invalid email or password" }, { status: 401 });
     }
 
+    if (user.status === "suspended") {
+      return NextResponse.json(
+        { error: "This account has been suspended. Please contact support." },
+        { status: 403 }
+      );
+    }
+
     if (user.emailVerified === false) {
       return NextResponse.json(
         { error: "Please confirm your email before signing in.", code: "EMAIL_NOT_VERIFIED" },
@@ -40,6 +47,8 @@ export async function POST(request: NextRequest) {
         firstName: user.firstName,
         lastName: user.lastName,
         role: user.role,
+        adminRole: user.adminRole,
+        status: user.status || "active",
         isVerified: user.isVerified,
         location: user.location,
         phone: user.phone,

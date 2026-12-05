@@ -6,6 +6,8 @@ export interface User {
   avatar?: string;
   authProvider?: "email" | "google";
   role: "customer" | "shop_owner" | "admin";
+  adminRole?: "super_admin" | "finance_admin" | "verification_officer" | "support_admin";
+  status?: "active" | "suspended";
   isVerified: boolean;
   location?: string;
   phone?: string;
@@ -48,7 +50,7 @@ export interface Shop {
   description: string;
   ownerId: string;
   locationId?: string;
-  status: "pending" | "verified" | "rejected";
+  status: "pending" | "verified" | "rejected" | "suspended";
   contact: {
     phone: string;
     email: string;

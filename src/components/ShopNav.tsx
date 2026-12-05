@@ -28,7 +28,7 @@ export default function ShopNav() {
     )}>
       <div className="flex items-center justify-between gap-3 px-4 lg:px-6 h-14 max-w-7xl mx-auto">
         <Link href="/shop/overview" aria-label="Pakalale My Shop" className="flex items-center gap-2 min-w-0">
-          <Image src="/logo.png" alt="Pakalale Market" className="h-8 w-auto shrink-0" width={320} height={112} priority />
+          <Image src="/logo.png" alt="Pakalale Market" className="h-8 w-auto object-contain shrink-0" width={1536} height={1024} priority />
         </Link>
 
         {/* The desktop sidebar carries the sections, so the bar stays lean at lg. */}

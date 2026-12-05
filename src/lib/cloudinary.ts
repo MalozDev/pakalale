@@ -16,24 +16,30 @@ export async function uploadToCloudinary(
   buffer: Buffer,
   options: {
     folder?: string;
-    resourceType?: "image" | "video" | "audio" | "auto";
+    resourceType?: "image" | "video" | "audio" | "raw" | "auto";
     publicId?: string;
     transformation?: Record<string, unknown>;
     filename?: string;
+    mimeType?: string;
   } = {}
 ): Promise<{ url: string; publicId: string; format: string; resourceType: string }> {
-  const { folder = "pakalale", resourceType = "auto", publicId, transformation, filename } = options;
+  const { folder = "pakalale", resourceType = "auto", publicId, transformation, filename, mimeType } = options;
 
   // Convert buffer to base64 data URI for serverless compatibility
   const base64 = buffer.toString("base64");
-  const dataUri = `data:application/octet-stream;base64,${base64}`;
+  const safeMime = mimeType && mimeType.includes("/") ? mimeType : "application/octet-stream";
+  const dataUri = `data:${safeMime};base64,${base64}`;
+  const safeFilename = filename?.replace(/[^a-zA-Z0-9._-]/g, "_");
+  const filenameId = safeFilename
+    ? `${Date.now()}-${resourceType === "raw" ? safeFilename : safeFilename.replace(/\.[^.]+$/, "") || "upload"}`
+    : undefined;
 
   const uploadOptions: Record<string, unknown> = {
     folder,
     resource_type: resourceType === "auto" ? "auto" : resourceType,
     ...(publicId ? { public_id: publicId } : {}),
     ...(transformation ? { transformation } : {}),
-    ...(filename ? { public_id: `${folder}/${Date.now()}-${filename.replace(/[^a-zA-Z0-9.-]/g, "_")}` } : {}),
+    ...(filenameId ? { public_id: filenameId } : {}),
   };
 
   try {

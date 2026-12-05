@@ -262,7 +262,12 @@ export function useShops(params?: { locationId?: string; ownerId?: string; searc
 }
 
 export function useShop(id: string | null) {
-  return useFetch<{ shop: ShopData }>(id ? `/api/shops?id=${id}` : null, [id]);
+  const [ownerViewKey] = useState(() => Math.random().toString(36).slice(2));
+  // Keep owner-only verification fields separate from public shop cache entries.
+  return useFetch<{ shop: ShopData }>(
+    id ? `/api/shops?id=${id}&ownerView=${ownerViewKey}` : null,
+    [id, ownerViewKey]
+  );
 }
 
 export interface ShopVisitorData {

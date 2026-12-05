@@ -9,11 +9,16 @@ export async function GET(request: NextRequest) {
     if (!user) return NextResponse.json({ error: "Not signed in" }, { status: 401 });
     await connectToDatabase();
     const profile = await User.findById(user.id).select("-password +googleId").lean();
-    if (!profile) return NextResponse.json({ error: "Not signed in" }, { status: 401 });
+    if (!profile || profile.status === "suspended") {
+      return NextResponse.json({ error: "Not signed in" }, { status: 401 });
+    }
     return NextResponse.json({
       user: {
         id: profile._id.toString(), email: profile.email, firstName: profile.firstName,
-        lastName: profile.lastName, role: profile.role, isVerified: profile.isVerified,
+        lastName: profile.lastName, role: profile.role,
+        adminRole: profile.role === "admin" ? (profile.adminRole || "super_admin") : undefined,
+        status: profile.status || "active",
+        isVerified: profile.isVerified,
         location: profile.location, phone: profile.phone, defaultAddress: profile.defaultAddress,
         authProvider: profile.authProvider || (profile.googleId ? "google" : "email"), bio: profile.bio, avatar: profile.avatar,
         lastActiveAt: profile.lastActiveAt?.toISOString?.() || null,
