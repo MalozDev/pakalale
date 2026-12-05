@@ -99,7 +99,9 @@ export default function MessageInput({
   };
 
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const input = e.currentTarget;
+    const file = input.files?.[0];
+    input.value = "";
     if (file) {
       if (file.type.startsWith("image/") || file.type.startsWith("video/")) onSendImage?.(file);
       else onSendFile?.(file);
@@ -361,7 +363,7 @@ export default function MessageInput({
           placeholder={placeholder}
           disabled={disabled || uploading}
           rows={1}
-          className="flex-1 px-3 py-2 bg-muted border border-border rounded-full text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring resize-none h-[40px] max-h-[100px]"
+          className="min-w-0 flex-1 px-3 py-2 bg-muted border border-border rounded-full text-sm placeholder:text-muted-foreground focus:outline-none focus:ring-2 focus:ring-ring resize-none h-[40px] max-h-[100px]"
         />
 
         {message.trim() ? (

@@ -18,6 +18,7 @@ import {
 import { useSocket, type SocketMessage } from "@/hooks/useSocket";
 import { useOnlineStore } from "@/store/onlineStore";
 import { chatDayKey, formatChatDateDivider, formatLastSeen } from "@/lib/formatTime";
+import { getMessageReplyPreview } from "@/lib/chat";
 
 export default function ChatPage() {
   const searchParams = useSearchParams();
@@ -66,6 +67,7 @@ export default function ChatPage() {
   const {
     data: messagesData,
     refetch: refetchMessages,
+    setData: setMessagesData,
   } = useChatMessages(activeChat?.id || null);
   const messages: MessageData[] = messagesData?.messages || [];
 
@@ -225,17 +227,57 @@ export default function ChatPage() {
 
   // Mark messages as read when chat is opened
   useEffect(() => {
-    if (!activeChat?.id || !user?.id) return;
-    fetch("/api/chat", {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        action: "markRead",
-        chatId: activeChat.id,
-        senderId: user.id,
-      }),
-    }).catch(() => {});
-  }, [activeChat?.id, user?.id, allMessages.length]);
+    if (
+      !activeChat?.id ||
+      !user?.id ||
+      !messagesData ||
+      messagesData.messages.some((message) => message.chatId !== activeChat.id) ||
+      !messagesData.messages.some((message) => message.senderId !== user.id && !message.isRead)
+    ) return;
+
+    const unreadMessageIds = new Set(
+      messagesData.messages
+        .filter((message) => message.senderId !== user.id && !message.isRead)
+        .map((message) => message.id)
+    );
+    let cancelled = false;
+    const markAsRead = async () => {
+      try {
+        const response = await fetch("/api/chat", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "markRead",
+            chatId: activeChat.id,
+            senderId: user.id,
+          }),
+        });
+        if (!response.ok) throw new Error(`Failed to mark messages read (${response.status})`);
+        if (cancelled) return;
+
+        setMessagesData((previous) => ({
+          messages: (previous?.messages || []).map((message) =>
+            message.chatId === activeChat.id && unreadMessageIds.has(message.id)
+              ? {
+                  ...message,
+                  isRead: true,
+                  readBy: message.readBy.includes(user.id)
+                    ? message.readBy
+                    : [...message.readBy, user.id],
+                }
+              : message
+          ),
+        }));
+      } catch (error) {
+        if (!cancelled) console.error("Failed to mark chat messages as read:", error);
+      }
+    };
+    void markAsRead();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeChat?.id, user?.id, messagesData, setMessagesData]);
 
   // Clear typing indicator after 3 seconds
   useEffect(() => {
@@ -382,8 +424,7 @@ export default function ChatPage() {
   const handleReply = (message: MessageData) => {
     setReplyTo({
       messageId: message.id,
-      content:
-        message.type === "voice" ? "🎤 Voice message" : message.content,
+      content: getMessageReplyPreview(message.content, message.type),
       senderName: message.senderName,
     });
   };
@@ -477,8 +518,6 @@ export default function ChatPage() {
         <ChatListSimple
           userId={user?.id || ""}
           onChatSelect={handleChatSelect}
-          onNewChat={() => {}}
-          onBack={() => window.history.back()}
         />
       </div>
     );

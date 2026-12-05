@@ -22,6 +22,7 @@ import {
 } from "@/lib/orderStatus";
 import Order from "@/models/Order";
 import Product from "@/models/Product";
+import Review from "@/models/Review";
 import Shop from "@/models/Shop";
 import User from "@/models/User";
 import { FeedPost } from "@/models/FeedPost";
@@ -150,6 +151,26 @@ export async function GET(request: NextRequest) {
       }
     }
 
+    const reviewsByOrder = new Map<
+      string,
+      { id: string; rating: number; comment: string; createdAt: Date }
+    >();
+    if (session.role === "customer" && orders.length > 0) {
+      const reviews = await Review.find({
+        orderId: { $in: orders.map((order) => order._id) },
+      })
+        .select("orderId rating comment createdAt")
+        .lean();
+      reviews.forEach((review) =>
+        reviewsByOrder.set(review.orderId.toString(), {
+          id: review._id.toString(),
+          rating: review.rating,
+          comment: review.comment || "",
+          createdAt: review.createdAt,
+        })
+      );
+    }
+
     return NextResponse.json({
       orders: orders.map((o) => {
         const populatedShop = o.shopId as unknown as Record<string, unknown>;
@@ -175,6 +196,9 @@ export async function GET(request: NextRequest) {
           ...o,
           id: o._id.toString(),
           status: normalizeOrderStatus(o.status),
+          ...(session.role === "customer"
+            ? { review: reviewsByOrder.get(o._id.toString()) ?? null }
+            : {}),
           customerDistanceKm,
           customerEtaMinutes:
             typeof customerDistanceKm === "number"

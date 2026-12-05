@@ -3,6 +3,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { connectToDatabase } from "@/lib/mongodb";
 import { Chat, Message } from "@/models/Message";
 import { getCached, setCache, invalidateCache } from "@/lib/cache";
+import { getSessionUser } from "@/lib/session";
+import { getMessageReplyPreview } from "@/lib/chat";
 
 export const maxDuration = 30;
 
@@ -17,13 +19,35 @@ function toStr(val: unknown): string {
 
 export async function GET(request: NextRequest) {
   try {
+    const session = await getSessionUser(request);
+    if (!session) {
+      return NextResponse.json({ error: "Authentication required" }, { status: 401 });
+    }
+
     await connectToDatabase();
     const { searchParams } = new URL(request.url);
 
-    const userId = searchParams.get("userId");
+    const requestedUserId = searchParams.get("userId");
+    const userId = session.id;
     const chatId = searchParams.get("chatId");
 
+    if (requestedUserId && requestedUserId !== userId && session.role !== "admin") {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+
     if (chatId) {
+      if (!mongoose.isValidObjectId(chatId)) {
+        return NextResponse.json({ error: "Invalid chatId" }, { status: 400 });
+      }
+      const accessibleChat = await Chat.exists({
+        _id: chatId,
+        participants: userId,
+        isActive: true,
+      });
+      if (!accessibleChat) {
+        return NextResponse.json({ error: "Chat not found" }, { status: 404 });
+      }
+
       const cacheKey = `chat:messages:${chatId}`;
       const cached = getCached(cacheKey);
       if (cached) return NextResponse.json(cached);
@@ -44,7 +68,13 @@ export async function GET(request: NextRequest) {
           type: m.type,
           isRead: m.isRead,
           readBy: m.readBy?.map((r) => toStr(r)) || [],
-          replyTo: m.replyTo,
+          replyTo: m.replyTo
+            ? {
+                messageId: toStr(m.replyTo.messageId),
+                content: m.replyTo.content,
+                senderName: m.replyTo.senderName,
+              }
+            : undefined,
           timestamp: m.timestamp,
         })),
       };
@@ -52,16 +82,16 @@ export async function GET(request: NextRequest) {
       return NextResponse.json(result);
     }
 
-    if (!userId) {
-      return NextResponse.json({ error: "userId is required" }, { status: 400 });
-    }
-
     const listCacheKey = `chat:list:${userId}`;
     const cachedList = getCached(listCacheKey);
     if (cachedList) return NextResponse.json(cachedList);
 
     // Fetch chats — minimal fields
-    const chats = await Chat.find({ participants: userId, isActive: true })
+    const chats = await Chat.find({
+      participants: userId,
+      isActive: true,
+      archivedBy: { $ne: userId },
+    })
       .sort({ lastMessageTime: -1 })
       .select("type participants lastMessage lastMessageTime isActive createdAt updatedAt")
       .limit(100)
@@ -192,56 +222,110 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
+    const session = await getSessionUser(request);
+    if (!session) {
+      return NextResponse.json({ error: "Authentication required" }, { status: 401 });
+    }
+
     await connectToDatabase();
     const body = await request.json();
 
-    if (body.chatId && body.content) {
+    if (body.chatId) {
+      if (!mongoose.isValidObjectId(body.chatId)) {
+        return NextResponse.json({ error: "Invalid chatId" }, { status: 400 });
+      }
+      if (body.senderId && body.senderId !== session.id) {
+        return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+      }
+      if (session.role === "admin") {
+        return NextResponse.json({ error: "This account cannot send chat messages" }, { status: 403 });
+      }
+      if (typeof body.content !== "string" || !body.content.trim()) {
+        return NextResponse.json({ error: "Message content is required" }, { status: 400 });
+      }
+
+      const chat = await Chat.findOne({
+        _id: body.chatId,
+        participants: session.id,
+        isActive: true,
+      }).select("participants");
+      if (!chat) {
+        return NextResponse.json({ error: "Chat not found" }, { status: 404 });
+      }
+
+      const messageType = body.type || "text";
+      if (!["text", "image", "file", "voice"].includes(messageType)) {
+        return NextResponse.json({ error: "Invalid message type" }, { status: 400 });
+      }
+
+      const User = (await import("@/models/User")).default;
+      const sender = await User.findById(session.id).select("firstName lastName role").lean();
+      if (!sender || sender.role !== session.role) {
+        return NextResponse.json({ error: "Account not found" }, { status: 404 });
+      }
+
+      let replyTo: { messageId: mongoose.Types.ObjectId; content: string; senderName: string } | undefined;
+      if (body.replyTo) {
+        const replyMessageId = body.replyTo.messageId;
+        if (!mongoose.isValidObjectId(replyMessageId)) {
+          return NextResponse.json({ error: "Invalid reply message" }, { status: 400 });
+        }
+        const repliedMessage = await Message.findOne({
+          _id: replyMessageId,
+          chatId: chat._id,
+        }).select("content senderName type").lean();
+        if (!repliedMessage) {
+          return NextResponse.json({ error: "Reply message not found" }, { status: 404 });
+        }
+        replyTo = {
+          messageId: repliedMessage._id,
+          content: getMessageReplyPreview(repliedMessage.content, repliedMessage.type),
+          senderName: repliedMessage.senderName,
+        };
+      }
+
       const messageData: Record<string, unknown> = {
-        chatId: body.chatId,
-        senderId: body.senderId,
-        senderName: body.senderName,
-        senderRole: body.senderRole,
-        content: body.content,
-        type: body.type || "text",
+        chatId: chat._id,
+        senderId: session.id,
+        senderName: `${sender.firstName} ${sender.lastName}`.trim(),
+        senderRole: session.role,
+        content: body.content.trim(),
+        type: messageType,
         timestamp: new Date(),
         isRead: false,
         readBy: [],
       };
-      if (body.replyTo) {
-        messageData.replyTo = body.replyTo;
-      }
+      if (replyTo) messageData.replyTo = replyTo;
       const message = await Message.create(messageData);
 
-      await Chat.findByIdAndUpdate(body.chatId, {
+      await Chat.findByIdAndUpdate(chat._id, {
         lastMessage: message._id,
-        lastMessageTime: new Date(),
+        lastMessageTime: message.timestamp,
+        archivedBy: [],
       });
 
-      // Invalidate caches for all participants
-      if (body.senderId) invalidateCache(`chat:list:${body.senderId}`);
+      chat.participants.forEach((p) => invalidateCache(`chat:list:${toStr(p)}`));
       invalidateCache(`chat:messages:${body.chatId}`);
-      // Also invalidate other participants' chat lists
-      const chat = await Chat.findById(body.chatId).select("participants").lean();
-      if (chat) {
-        chat.participants.forEach((p: mongoose.Types.ObjectId) => {
-          invalidateCache(`chat:list:${toStr(p)}`);
+
+      const { createNotification } = await import("@/lib/notifications");
+      const recipientIds = chat.participants
+        .map((p) => toStr(p))
+        .filter((p) => p !== session.id);
+      const recipientUsers = await User.find({ _id: { $in: recipientIds } })
+        .select("role")
+        .lean();
+      const recipientRoles = new Map(
+        recipientUsers.map((recipient) => [toStr(recipient._id), recipient.role])
+      );
+
+      for (const recipientId of recipientIds) {
+        await createNotification({
+          userId: recipientId,
+          type: "message",
+          title: `New message from ${message.senderName}`,
+          message: message.content.length > 100 ? message.content.slice(0, 100) + "..." : message.content,
+          actionUrl: `/${recipientRoles.get(recipientId) === "shop_owner" ? "shop" : "customer"}/chat?chatId=${body.chatId}`,
         });
-
-        // Notify other participants of the new message
-        const { createNotification } = await import("@/lib/notifications");
-        const recipientIds = chat.participants
-          .map((p) => toStr(p))
-          .filter((p) => p !== body.senderId);
-
-        for (const recipientId of recipientIds) {
-          await createNotification({
-            userId: recipientId,
-            type: "message",
-            title: `New message from ${body.senderName}`,
-            message: body.content.length > 100 ? body.content.slice(0, 100) + "..." : body.content,
-            actionUrl: `/customer/chat?chatId=${body.chatId}`,
-          });
-        }
       }
 
       return NextResponse.json(
@@ -255,6 +339,14 @@ export async function POST(request: NextRequest) {
             content: message.content,
             type: message.type,
             isRead: message.isRead,
+            readBy: message.readBy.map((reader) => toStr(reader)),
+            replyTo: message.replyTo
+              ? {
+                  messageId: toStr(message.replyTo.messageId),
+                  content: message.replyTo.content,
+                  senderName: message.replyTo.senderName,
+                }
+              : undefined,
             timestamp: message.timestamp,
           },
         },
@@ -263,13 +355,17 @@ export async function POST(request: NextRequest) {
     }
 
     // ── Validate participants ──
-    if (!body.participants || body.participants.length < 2) {
-      return NextResponse.json({ error: "At least 2 participants required" }, { status: 400 });
+    if (
+      !Array.isArray(body.participants) ||
+      body.participants.length !== 2 ||
+      body.participants.some((id: unknown) => typeof id !== "string" || !mongoose.isValidObjectId(id)) ||
+      new Set(body.participants).size !== 2
+    ) {
+      return NextResponse.json({ error: "Exactly 2 valid participants are required" }, { status: 400 });
     }
 
-    // Prevent self-messaging
-    if (body.participants[0] === body.participants[1]) {
-      return NextResponse.json({ error: "Cannot chat with yourself" }, { status: 400 });
+    if (!body.participants.includes(session.id)) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
 
     // Prevent shop-to-shop and customer-to-customer chats
@@ -298,6 +394,10 @@ export async function POST(request: NextRequest) {
 
     if (existingChat) {
       const chat = existingChat;
+      if (chat.archivedBy?.some((participant) => toStr(participant) === session.id)) {
+        await Chat.findByIdAndUpdate(chat._id, { $pull: { archivedBy: session.id } });
+        invalidateCache(`chat:list:${session.id}`);
+      }
 
       return NextResponse.json({
         chat: {
@@ -324,14 +424,17 @@ export async function POST(request: NextRequest) {
     // Notify the other participant about the new chat
     const { createNotification } = await import("@/lib/notifications");
     const newChatId = chat._id.toString();
-    const recipientIds = chat.participants.map((p) => toStr(p)).filter((p) => p !== body.participants[0]);
+    const recipientIds = chat.participants.map((p) => toStr(p)).filter((p) => p !== session.id);
+    const roleById = new Map(
+      participantUsers.map((participant) => [toStr(participant._id), participant.role])
+    );
     for (const recipientId of recipientIds) {
       await createNotification({
         userId: recipientId,
         type: "message",
         title: "New conversation",
         message: "Someone wants to chat with you.",
-        actionUrl: `/customer/chat?chatId=${newChatId}`,
+        actionUrl: `/${roleById.get(recipientId) === "shop_owner" ? "shop" : "customer"}/chat?chatId=${newChatId}`,
       });
     }
 
@@ -356,47 +459,105 @@ export async function POST(request: NextRequest) {
 
 export async function PUT(request: NextRequest) {
   try {
+    const session = await getSessionUser(request);
+    if (!session) {
+      return NextResponse.json({ error: "Authentication required" }, { status: 401 });
+    }
+
     await connectToDatabase();
     const body = await request.json();
     const { action, messageId, chatId, senderId, content } = body;
 
-    if (action === "markRead" && chatId && senderId) {
+    if (action === "markRead" && chatId) {
+      if (!mongoose.isValidObjectId(chatId)) {
+        return NextResponse.json({ error: "Invalid chatId" }, { status: 400 });
+      }
+      if (senderId && senderId !== session.id) {
+        return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+      }
+      const chat = await Chat.exists({
+        _id: chatId,
+        participants: session.id,
+        isActive: true,
+      });
+      if (!chat) {
+        return NextResponse.json({ error: "Chat not found" }, { status: 404 });
+      }
       await Message.updateMany(
-        { chatId, senderId: { $ne: senderId }, isRead: false },
-        { $set: { isRead: true }, $addToSet: { readBy: senderId } }
+        { chatId, senderId: { $ne: session.id }, isRead: false },
+        { $set: { isRead: true }, $addToSet: { readBy: session.id } }
       );
       invalidateCache(`chat:messages:${chatId}`);
-      invalidateCache(`chat:list:${senderId}`);
+      invalidateCache(`chat:list:${session.id}`);
       return NextResponse.json({ success: true });
     }
 
-    if (action === "edit" && messageId && content) {
-      const msg = await Message.findById(messageId);
+    if (action === "edit" && messageId) {
+      if (!mongoose.isValidObjectId(messageId)) {
+        return NextResponse.json({ error: "Invalid messageId" }, { status: 400 });
+      }
+      if (typeof content !== "string" || !content.trim()) {
+        return NextResponse.json({ error: "Message content is required" }, { status: 400 });
+      }
+      const msg = await Message.findOne({ _id: messageId, senderId: session.id });
       if (!msg) return NextResponse.json({ error: "Message not found" }, { status: 404 });
-      msg.content = content;
+      msg.content = content.trim();
       await msg.save();
       invalidateCache(`chat:messages:${msg.chatId}`);
+      const chat = await Chat.findById(msg.chatId).select("participants").lean();
+      chat?.participants.forEach((participant) => invalidateCache(`chat:list:${toStr(participant)}`));
       return NextResponse.json({ message: { id: msg._id.toString(), content: msg.content } });
     }
 
     if (action === "delete" && messageId) {
-      const msg = await Message.findById(messageId);
-      await Message.findByIdAndDelete(messageId);
-      if (msg) invalidateCache(`chat:messages:${msg.chatId}`);
+      if (!mongoose.isValidObjectId(messageId)) {
+        return NextResponse.json({ error: "Invalid messageId" }, { status: 400 });
+      }
+      const msg = await Message.findOne({ _id: messageId, senderId: session.id });
+      if (!msg) return NextResponse.json({ error: "Message not found" }, { status: 404 });
+      const chat = await Chat.findById(msg.chatId).select("participants lastMessage createdAt").lean();
+      if (!chat || !chat.participants.some((participant) => toStr(participant) === session.id)) {
+        return NextResponse.json({ error: "Chat not found" }, { status: 404 });
+      }
+      await Message.findByIdAndDelete(msg._id);
+      if (toStr(chat.lastMessage) === msg._id.toString()) {
+        const [latestMessage] = await Message.find({ chatId: msg.chatId })
+          .sort({ timestamp: -1, _id: -1 })
+          .limit(1)
+          .select("_id timestamp")
+          .lean();
+        if (latestMessage) {
+          await Chat.findByIdAndUpdate(msg.chatId, {
+            lastMessage: latestMessage._id,
+            lastMessageTime: latestMessage.timestamp,
+          });
+        } else {
+          await Chat.findByIdAndUpdate(msg.chatId, {
+            $unset: { lastMessage: 1 },
+            $set: { lastMessageTime: chat.createdAt },
+          });
+        }
+      }
+      invalidateCache(`chat:messages:${msg.chatId}`);
+      chat.participants.forEach((participant) => invalidateCache(`chat:list:${toStr(participant)}`));
       return NextResponse.json({ success: true });
     }
 
-    if (action === "archive" && body.chatId && body.userId) {
-      // Archive chat for this user by removing them from participants
-      const chat = await Chat.findById(body.chatId);
+    if (action === "archive" && body.chatId) {
+      if (!mongoose.isValidObjectId(body.chatId)) {
+        return NextResponse.json({ error: "Invalid chatId" }, { status: 400 });
+      }
+      if (body.userId && body.userId !== session.id) {
+        return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+      }
+      const chat = await Chat.findOne({
+        _id: body.chatId,
+        participants: session.id,
+        isActive: true,
+      }).select("participants");
       if (!chat) return NextResponse.json({ error: "Chat not found" }, { status: 404 });
-      await Chat.findByIdAndUpdate(body.chatId, { isActive: false });
-
-      invalidateCache(`chat:list:${body.userId}`);
-      // Also invalidate other participants
-      chat.participants.forEach((p: mongoose.Types.ObjectId) => {
-        invalidateCache(`chat:list:${toStr(p)}`);
-      });
+      await Chat.findByIdAndUpdate(body.chatId, { $addToSet: { archivedBy: session.id } });
+      invalidateCache(`chat:list:${session.id}`);
       return NextResponse.json({ success: true });
     }
 

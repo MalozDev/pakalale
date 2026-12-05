@@ -256,12 +256,12 @@ export default function MessageBubble({
 
   return (
     <div
-      className={cn("flex group", isOwn ? "justify-end" : "justify-start")}
+      className={cn("flex w-full min-w-0 group", isOwn ? "justify-end" : "justify-start")}
       ref={bubbleRef}
     >
       <div
         className={cn(
-          "flex items-end gap-2 max-w-[80%]",
+          "flex min-w-0 max-w-[85%] items-end gap-2",
           isOwn ? "flex-row-reverse" : ""
         )}
       >
@@ -275,7 +275,7 @@ export default function MessageBubble({
         )}
 
         <div
-          className="relative no-context-menu"
+          className="relative min-w-0 max-w-full no-context-menu"
           onTouchStart={handleTouchStart}
           onTouchMove={handleTouchMove}
           onTouchEnd={handleTouchEnd}
@@ -301,7 +301,7 @@ export default function MessageBubble({
           {message.replyTo && (
             <div
               className={cn(
-                "mb-1 p-2 rounded-lg border-l-4 text-xs cursor-pointer hover:opacity-80",
+                "mb-1 min-w-0 max-w-full overflow-hidden p-2 rounded-lg border-l-4 text-xs cursor-pointer hover:opacity-80",
                 isOwn
                   ? "bg-primary/10 border-primary"
                   : "bg-muted border-muted-foreground/30"
@@ -310,13 +310,13 @@ export default function MessageBubble({
               <p className="text-muted-foreground mb-0.5 font-medium">
                 {message.replyTo.senderName}
               </p>
-              <p className="truncate">{message.replyTo.content}</p>
+              <p className="line-clamp-2 break-words [overflow-wrap:anywhere]">{message.replyTo.content}</p>
             </div>
           )}
 
           <div
             className={cn(
-              "rounded-2xl text-sm message-bubble-text select-none",
+              "w-fit min-w-0 max-w-full rounded-2xl text-sm message-bubble-text select-none",
               isMediaMessage ? "bg-transparent p-1" : "px-3 py-2",
               !isMediaMessage && isOwn
                 ? "bg-primary text-primary-foreground rounded-br-md"
@@ -330,15 +330,15 @@ export default function MessageBubble({
             {message.type === "voice" ? (
               <VoiceMessage audioSrc={message.content} isOwn={isOwn} />
             ) : isEditing ? (
-              <div className="min-w-[180px]">
+              <div className="min-w-0 max-w-full">
                 <textarea
                   ref={editInputRef}
                   value={editContent}
                   onChange={(e) => setEditContent(e.target.value)}
                   onKeyDown={handleEditKeyDown}
-                  rows={1}
+                  rows={3}
                   className={cn(
-                    "w-full bg-transparent border-none outline-none resize-none text-sm p-0",
+                    "w-full max-h-48 overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] bg-transparent border-none outline-none resize-none text-sm p-0",
                     isOwn
                       ? "text-primary-foreground placeholder:text-primary-foreground/50"
                       : "text-foreground placeholder:text-muted-foreground"
@@ -385,7 +385,7 @@ export default function MessageBubble({
                 )}
               </div>
             ) : (
-              <p className="whitespace-pre-wrap break-words">{message.content}</p>
+              <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{message.content}</p>
             )}
 
             <div

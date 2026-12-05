@@ -27,7 +27,19 @@ import {
 import { cn } from "@/lib/utils";
 import { useAuthStore } from "@/store/authStore";
 
-const STARS = [5, 4, 3, 2, 1];
+const STARS = [1, 2, 3, 4, 5];
+
+interface OrderReview {
+  id: string;
+  rating: number;
+  comment: string;
+  createdAt: string;
+}
+
+interface ReviewDraft {
+  rating: number | null;
+  comment: string;
+}
 
 interface OrderLine {
   quantity: number;
@@ -38,6 +50,7 @@ interface OrderLine {
 interface CustomerOrder {
   id: string;
   status: string;
+  review?: OrderReview | null;
   items: OrderLine[];
   subtotal?: number;
   deliveryFee?: number;
@@ -113,6 +126,21 @@ function productName(line: OrderLine) {
   return typeof line.productId === "string" ? "Product" : line.productId.name || "Product";
 }
 
+function isOrderReview(value: unknown): value is OrderReview {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "id" in value &&
+    typeof value.id === "string" &&
+    "rating" in value &&
+    typeof value.rating === "number" &&
+    "comment" in value &&
+    typeof value.comment === "string" &&
+    "createdAt" in value &&
+    typeof value.createdAt === "string"
+  );
+}
+
 export default function CustomerOrdersPage() {
   const router = useRouter();
   const user = useAuthStore((state) => state.user);
@@ -121,9 +149,7 @@ export default function CustomerOrdersPage() {
   const [error, setError] = useState("");
   const [busyOrder, setBusyOrder] = useState<string | null>(null);
   const [statusFilter, setStatusFilter] = useState("active");
-  // Drafts are only what the customer is typing; nothing is sent until Submit.
-  const [reviews, setReviews] = useState<Record<string, { rating: number; comment: string }>>({});
-  const [submittedReviews, setSubmittedReviews] = useState<Record<string, { rating: number; comment: string }>>({});
+  const [reviewDrafts, setReviewDrafts] = useState<Record<string, ReviewDraft>>({});
   const [dismissedReviews, setDismissedReviews] = useState<Record<string, boolean>>({});
   const [submittingReview, setSubmittingReview] = useState<string | null>(null);
 
@@ -259,30 +285,51 @@ export default function CustomerOrdersPage() {
 
   const submitReview = async (order: CustomerOrder, rating: number, comment: string) => {
     if (!user?.id) return;
+    setError("");
     setSubmittingReview(order.id);
     try {
       const response = await fetch("/api/reviews", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          customerId: user.id,
-          shopId: typeof order.shopId === "string" ? order.shopId : order.shopId.id,
           orderId: order.id,
           rating,
           comment: comment.trim() || undefined,
         }),
       });
-      const data = await response.json();
-      if (!response.ok) throw new Error(data.error || "Could not submit review");
-      setSubmittedReviews((prev) => ({ ...prev, [order.id]: { rating, comment } }));
-      setReviews((prev) => {
+      const data: unknown = await response.json();
+      if (!response.ok) {
+        const message =
+          typeof data === "object" &&
+          data !== null &&
+          "error" in data &&
+          typeof data.error === "string"
+            ? data.error
+            : "Could not submit review";
+        throw new Error(message);
+      }
+      const review =
+        typeof data === "object" && data !== null && "review" in data ? data.review : null;
+      if (!isOrderReview(review)) throw new Error("The review could not be saved");
+      setOrders((prev) =>
+        prev.map((current) => (current.id === order.id ? { ...current, review } : current))
+      );
+      setReviewDrafts((prev) => {
         const next = { ...prev };
         delete next[order.id];
         return next;
       });
-      toast.success("Review submitted. Thanks for your feedback!", { id: "customer-review" });
+      setDismissedReviews((prev) => ({ ...prev, [order.id]: false }));
+      toast.success(
+        response.status === 200
+          ? "This order was already rated. Its saved rating is shown."
+          : "Review submitted. Thanks for your feedback!",
+        { id: "customer-review" }
+      );
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Could not submit review");
+      toast.error(cause instanceof Error ? cause.message : "Could not submit review", {
+        id: "customer-review",
+      });
     } finally {
       setSubmittingReview(null);
     }
@@ -529,47 +576,86 @@ export default function CustomerOrdersPage() {
                     </Button>
                   )}
 
-                  {status === "completed" && !submittedReviews[order.id] && !dismissedReviews[order.id] && (
-                    <div className="mt-1 border-t border-border pt-3">
-                      <p className="mb-2 text-xs font-medium">How was your order?</p>
-                      <div className="mb-2 flex gap-1">
+                  {status === "completed" && order.review && (
+                    <div className="mt-1 space-y-2 border-t border-border pt-3">
+                      <p className="text-xs font-medium">Your rating</p>
+                      <div
+                        className="flex gap-1"
+                        aria-label={`${order.review?.rating ?? 0} out of 5 stars`}
+                      >
                         {STARS.map((star) => (
-                          <button
+                          <Star
                             key={star}
-                            type="button"
-                            className="p-1 transition-colors"
-                            onClick={() =>
-                              setReviews((prev) => ({
-                                ...prev,
-                                [order.id]: { rating: star, comment: prev[order.id]?.comment || "" },
-                              }))
-                            }
-                          >
-                            <Star
-                              className={`h-5 w-5 ${star <= (reviews[order.id]?.rating || 3) ? "text-yellow-400 fill-yellow-400" : "text-muted"}`}
-                            />{" "}
-                          </button>
+                            aria-hidden="true"
+                            className={`h-4 w-4 ${star <= (order.review?.rating ?? 0) ? "fill-yellow-400 text-yellow-400" : "text-muted"}`}
+                          />
                         ))}
                       </div>
-                      <Textarea
-                        value={reviews[order.id]?.comment || ""}
-                        onChange={(e) =>
-                          setReviews((prev) => ({
-                            ...prev,
-                            [order.id]: { ...prev[order.id], comment: e.target.value },
-                          }))
-                        }
-                        placeholder="Write a short review (optional)..."
-                        className="h-16 resize-none text-xs"
-                      />
-                      <div className="mt-2 flex gap-2">
+                      {order.review.comment && (
+                        <p className="whitespace-pre-wrap break-words text-xs text-muted-foreground">
+                          {order.review.comment}
+                        </p>
+                      )}
+                    </div>
+                  )}
+
+                  {status === "completed" &&
+                    !order.review &&
+                    !dismissedReviews[order.id] && (
+                      <div className="mt-1 border-t border-border pt-3">
+                        <p className="mb-1 text-xs font-medium">How was your order?</p>
+                        <p className="mb-2 text-[11px] text-muted-foreground">
+                          Choose a star, then submit your rating. Ratings can’t be changed.
+                        </p>
+                        <div className="mb-2 flex gap-1" aria-label="Rate your order">
+                          {STARS.map((star) => (
+                            <button
+                              key={star}
+                              type="button"
+                              aria-label={`${star} star${star === 1 ? "" : "s"}`}
+                              aria-pressed={reviewDrafts[order.id]?.rating === star}
+                              disabled={submittingReview === order.id}
+                              className="rounded p-1 transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                              onClick={() =>
+                                setReviewDrafts((prev) => ({
+                                  ...prev,
+                                  [order.id]: {
+                                    rating: star,
+                                    comment: prev[order.id]?.comment || "",
+                                  },
+                                }))
+                              }
+                            >
+                              <Star
+                                aria-hidden="true"
+                                className={`h-5 w-5 ${star <= (reviewDrafts[order.id]?.rating || 0) ? "fill-yellow-400 text-yellow-400" : "text-muted"}`}
+                              />{" "}
+                            </button>
+                          ))}
+                        </div>
+                        <Textarea
+                          value={reviewDrafts[order.id]?.comment || ""}
+                          onChange={(e) =>
+                            setReviewDrafts((prev) => ({
+                              ...prev,
+                              [order.id]: {
+                                rating: prev[order.id]?.rating ?? null,
+                                comment: e.target.value,
+                              },
+                            }))
+                          }
+                          placeholder="Write a short review (optional)..."
+                          maxLength={1000}
+                          disabled={submittingReview === order.id}
+                          className="mb-2 h-16 resize-none text-xs"
+                        />
                         <Button
                           type="button"
                           size="sm"
-                          className="flex-1 text-xs"
-                          disabled={submittingReview === order.id || !reviews[order.id]?.rating}
+                          className="mr-2 text-xs"
+                          disabled={submittingReview === order.id || !reviewDrafts[order.id]?.rating}
                           onClick={() => {
-                            const draft = reviews[order.id];
+                            const draft = reviewDrafts[order.id];
                             if (draft?.rating) submitReview(order, draft.rating, draft.comment);
                           }}
                         >
@@ -584,18 +670,20 @@ export default function CustomerOrdersPage() {
                           type="button"
                           size="sm"
                           variant="ghost"
-                          className="text-xs"
+                          className="mt-1 text-xs"
+                          disabled={submittingReview === order.id}
                           onClick={() => {
-                            const next = { ...reviews };
-                            delete next[order.id];
-                            setReviews(next);
+                            setReviewDrafts((prev) => {
+                              const next = { ...prev };
+                              delete next[order.id];
+                              return next;
+                            });
                             setDismissedReviews((prev) => ({ ...prev, [order.id]: true }));
                           }}
                         >
                           Skip
                         </Button>
                       </div>
-                    </div>
                   )}
                 </div>
               </article>

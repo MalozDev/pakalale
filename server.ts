@@ -3,6 +3,9 @@ import { parse } from "url";
 import next from "next";
 import { Server } from "socket.io";
 import dotenv from "dotenv";
+import mongoose from "mongoose";
+import { getSessionUserFromToken } from "./src/lib/session";
+import { Chat } from "./src/models/Message";
 
 dotenv.config({ path: ".env", override: true });
 
@@ -38,51 +41,100 @@ app.prepare().then(() => {
     maxHttpBufferSize: 1e8, // 100MB for large file transfers
   });
 
+  io.use(async (socket, next) => {
+    try {
+      const cookieHeader = socket.handshake.headers.cookie || "";
+      const sessionCookie = cookieHeader
+        .split(";")
+        .map((cookie) => cookie.trim())
+        .find((cookie) => cookie.startsWith("pakalale-session="));
+      const token = sessionCookie
+        ? decodeURIComponent(sessionCookie.slice("pakalale-session=".length))
+        : undefined;
+      const session = await getSessionUserFromToken(token);
+      if (!session) {
+        next(new Error("Authentication required"));
+        return;
+      }
+      socket.data.userId = session.id;
+      next();
+    } catch (error) {
+      console.error("Socket authentication failed:", error);
+      next(new Error("Authentication failed"));
+    }
+  });
+
   // Expose the Socket.IO server so API routes running in this process can push
   // real-time events (notifications, message badges) to connected users.
   (globalThis as typeof globalThis & { __pakalaleIo?: Server }).__pakalaleIo = io;
 
   // Track online users
   const onlineUsers = new Map<string, Set<string>>();
-  const userSockets = new Map<string, string>();
+  const userSockets = new Map<string, Set<string>>();
 
   io.on("connection", (socket) => {
     console.log("🔌 Socket connected:", socket.id);
 
-    socket.on("register", (userId: string) => {
-      userSockets.set(userId, socket.id);
+    socket.on("register", (requestedUserId: string) => {
+      const userId = socket.data.userId as string;
+      if (requestedUserId !== userId) {
+        socket.disconnect(true);
+        return;
+      }
+      const sockets = userSockets.get(userId) || new Set<string>();
+      const wasOnline = sockets.size > 0;
+      sockets.add(socket.id);
+      userSockets.set(userId, sockets);
       // Personal room so server-side code can target this user directly.
       socket.join(`user:${userId}`);
-      // Broadcast this user coming online to ALL connected clients
-      io.emit("user_online", { userId });
+      if (!wasOnline) io.emit("user_online", { userId });
       // Send current online user list to the newly connected user
       const allOnlineUserIds = Array.from(userSockets.keys());
       socket.emit("online_users_list", { users: allOnlineUserIds });
       console.log(`👤 User registered: ${userId} -> ${socket.id}`);
     });
 
-    socket.on("join_chat", (chatId: string) => {
-      socket.join(chatId);
-      const userId = Array.from(userSockets.entries()).find(([, sid]) => sid === socket.id)?.[0];
-      if (userId) {
+    socket.on("join_chat", async (chatId: string) => {
+      const userId = socket.data.userId as string;
+      if (typeof chatId !== "string" || !mongoose.isValidObjectId(chatId)) return;
+
+      try {
+        const chat = await Chat.exists({ _id: chatId, participants: userId, isActive: true });
+        if (!chat) return;
+        const alreadyInRoom = socket.rooms.has(chatId);
+        socket.join(chatId);
         if (!onlineUsers.has(chatId)) onlineUsers.set(chatId, new Set());
-        onlineUsers.get(chatId)!.add(userId);
-        io.to(chatId).emit("user_joined", { userId, chatId });
+        const users = onlineUsers.get(chatId)!;
+        if (!users.has(userId)) {
+          users.add(userId);
+          io.to(chatId).emit("user_joined", { userId, chatId });
+        } else if (alreadyInRoom) {
+          return;
+        }
         console.log(`💬 User ${userId} joined chat ${chatId}`);
+      } catch (error) {
+        console.error("Socket chat join failed:", error);
       }
     });
 
-    socket.on("leave_chat", (chatId: string) => {
-      socket.leave(chatId);
-      const userId = Array.from(userSockets.entries()).find(([, sid]) => sid === socket.id)?.[0];
-      if (userId) {
-        onlineUsers.get(chatId)?.delete(userId);
+    socket.on("leave_chat", async (chatId: string) => {
+      const userId = socket.data.userId as string;
+      if (typeof chatId !== "string") return;
+      await socket.leave(chatId);
+      const otherSockets = userSockets.get(userId);
+      const stillInChat = otherSockets
+        ? Array.from(otherSockets).some((socketId) => {
+            const otherSocket = io.sockets.sockets.get(socketId);
+            return socketId !== socket.id && otherSocket?.rooms.has(chatId);
+          })
+        : false;
+      if (!stillInChat && onlineUsers.get(chatId)?.delete(userId)) {
         io.to(chatId).emit("user_left", { userId, chatId });
-        console.log(`🚪 User ${userId} left chat ${chatId}`);
       }
+      console.log(`🚪 User ${userId} left chat ${chatId}`);
     });
 
-    socket.on("send_message", (data: {
+    socket.on("send_message", async (data: {
       chatId: string;
       senderId: string;
       senderName: string;
@@ -94,59 +146,94 @@ app.prepare().then(() => {
       recipientId?: string;
       recipientIds?: string[];
     }) => {
-      // Broadcast to chat room (for users actively viewing the chat)
-      socket.to(data.chatId).emit("new_message", data);
+      const userId = socket.data.userId as string;
+      if (
+        !data ||
+        data.senderId !== userId ||
+        typeof data.chatId !== "string" ||
+        !mongoose.isValidObjectId(data.chatId) ||
+        typeof data.content !== "string"
+      ) return;
 
-      // Also notify recipients who are online but NOT viewing this chat, so
-      // their global unread badge updates in real-time. Recipients viewing the
-      // chat already got the message through the room broadcast above.
-      const recipients = data.recipientIds || (data.recipientId ? [data.recipientId] : []);
-      const chatRoom = io.sockets.adapter.rooms.get(data.chatId);
-      for (const rid of recipients) {
-        if (rid === data.senderId) continue;
-        const recipientRoom = io.sockets.adapter.rooms.get(`user:${rid}`);
-        if (!recipientRoom) continue;
-        const isViewingChat = chatRoom
-          ? [...recipientRoom].some((sid) => chatRoom.has(sid))
-          : false;
-        if (!isViewingChat) {
-          io.to(`user:${rid}`).emit("new_message", data);
+      try {
+        const chat = await Chat.findOne({
+          _id: data.chatId,
+          participants: userId,
+          isActive: true,
+        }).select("participants").lean();
+        if (!chat) return;
+
+        const recipients = chat.participants
+          .map((participant) => String(participant))
+          .filter((participantId) => participantId !== userId);
+        const message = { ...data, senderId: userId, recipientIds: recipients };
+
+        // Broadcast to chat members currently viewing this conversation.
+        socket.to(data.chatId).emit("new_message", message);
+
+        // Notify authenticated recipients who are not currently in the room.
+        const chatRoom = io.sockets.adapter.rooms.get(data.chatId);
+        for (const recipientId of recipients) {
+          const recipientRoom = io.sockets.adapter.rooms.get(`user:${recipientId}`);
+          if (!recipientRoom) continue;
+          const isViewingChat = chatRoom
+            ? [...recipientRoom].some((socketId) => chatRoom.has(socketId))
+            : false;
+          if (!isViewingChat) {
+            io.to(`user:${recipientId}`).emit("new_message", message);
+          }
         }
+      } catch (error) {
+        console.error("Socket message delivery failed:", error);
       }
-
-      console.log(`📨 Message in ${data.chatId} from ${data.senderName}: ${data.content.substring(0, 50)}`);
     });
 
     socket.on("typing", (data: { chatId: string; userId: string; userName: string }) => {
+      const userId = socket.data.userId as string;
+      if (!data || typeof data.chatId !== "string" || data.userId !== userId || !socket.rooms.has(data.chatId)) return;
+      const eventData = { ...data, userId };
       // Broadcast to chat room members
-      socket.to(data.chatId).emit("user_typing", data);
+      socket.to(data.chatId).emit("user_typing", eventData);
       // Also broadcast globally so chat list can show typing status
-      io.emit("user_typing_global", data);
+      io.emit("user_typing_global", eventData);
     });
 
     socket.on("stop_typing", (data: { chatId: string; userId: string }) => {
+      const userId = socket.data.userId as string;
+      if (!data || typeof data.chatId !== "string" || data.userId !== userId || !socket.rooms.has(data.chatId)) return;
+      const eventData = { ...data, userId };
       // Broadcast to chat room members
-      socket.to(data.chatId).emit("user_stop_typing", data);
+      socket.to(data.chatId).emit("user_stop_typing", eventData);
       // Also broadcast globally
-      io.emit("user_stop_typing_global", data);
+      io.emit("user_stop_typing_global", eventData);
     });
 
     socket.on("get_online_users", (chatId: string) => {
+      if (typeof chatId !== "string" || !socket.rooms.has(chatId)) return;
       const users = Array.from(onlineUsers.get(chatId) || []);
       socket.emit("online_users", { chatId, users });
     });
 
     socket.on("disconnect", () => {
-      const userId = Array.from(userSockets.entries()).find(([, sid]) => sid === socket.id)?.[0];
+      const userId = socket.data.userId as string | undefined;
       if (userId) {
-        userSockets.delete(userId);
+        const sockets = userSockets.get(userId);
+        if (sockets) {
+          sockets.delete(socket.id);
+          if (sockets.size === 0) {
+            userSockets.delete(userId);
+            io.emit("user_offline", { userId });
+          }
+        }
         onlineUsers.forEach((users, chatId) => {
-          if (users.delete(userId)) {
+          const otherSockets = userSockets.get(userId);
+          const stillInChat = otherSockets
+            ? Array.from(otherSockets).some((socketId) => io.sockets.sockets.get(socketId)?.rooms.has(chatId))
+            : false;
+          if (!stillInChat && users.delete(userId)) {
             io.to(chatId).emit("user_left", { userId, chatId });
           }
         });
-        // Broadcast this user going offline to ALL connected clients
-        io.emit("user_offline", { userId });
         console.log(`👤 User disconnected: ${userId}`);
       }
       console.log(`🔌 Socket disconnected: ${socket.id}`);

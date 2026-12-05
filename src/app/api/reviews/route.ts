@@ -5,6 +5,7 @@ import Review from "@/models/Review";
 import Shop from "@/models/Shop";
 import Product from "@/models/Product";
 import Order from "@/models/Order";
+import { getSessionUser } from "@/lib/session";
 import { normalizeOrderStatus } from "@/lib/orderStatus";
 import { invalidateCache } from "@/lib/cache";
 import { createNotification } from "@/lib/notifications";
@@ -17,6 +18,10 @@ function toStr(val: unknown): string {
     return String((val as { _id: unknown })._id);
   }
   return String(val);
+}
+
+function isDuplicateKeyError(error: unknown): boolean {
+  return typeof error === "object" && error !== null && "code" in error && error.code === 11000;
 }
 
 // GET: Fetch reviews for a shop or product
@@ -93,20 +98,51 @@ export async function GET(request: NextRequest) {
 // POST: Submit a review after order completion
 export async function POST(request: NextRequest) {
   try {
-    await connectToDatabase();
-    const body = await request.json();
-    const { customerId, shopId, productId, orderId, rating, comment } = body;
+    const session = await getSessionUser(request);
+    if (!session) {
+      return NextResponse.json({ error: "Please sign in" }, { status: 401 });
+    }
+    if (session.role !== "customer") {
+      return NextResponse.json({ error: "Only customers can review orders" }, { status: 403 });
+    }
 
-    if (!customerId || !shopId || !orderId || !rating) {
+    await connectToDatabase();
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
+    }
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return NextResponse.json({ error: "Invalid request body" }, { status: 400 });
+    }
+    const { orderId, productId, rating, comment } = body as Record<string, unknown>;
+
+    if (
+      typeof orderId !== "string" ||
+      !mongoose.isValidObjectId(orderId) ||
+      typeof rating !== "number" ||
+      !Number.isInteger(rating) ||
+      rating < 1 ||
+      rating > 5
+    ) {
       return NextResponse.json(
-        { error: "customerId, shopId, orderId, and rating are required" },
+        { error: "A valid orderId and a rating from 1 to 5 are required" },
         { status: 400 }
       );
     }
 
-    // Verify the order belongs to this customer and shop, and is completed
-    const order = await Order.findById(orderId).select("customerId shopId status").lean();
-    if (!order || toStr(order.customerId) !== toStr(customerId) || toStr(order.shopId) !== toStr(shopId)) {
+    if (productId !== undefined && (typeof productId !== "string" || !mongoose.isValidObjectId(productId))) {
+      return NextResponse.json({ error: "Invalid product" }, { status: 400 });
+    }
+    if (comment !== undefined && (typeof comment !== "string" || comment.length > 1000)) {
+      return NextResponse.json({ error: "Review comments must be 1,000 characters or fewer" }, { status: 400 });
+    }
+
+    const order = await Order.findOne({ _id: orderId, customerId: session.id })
+      .select("shopId status items.productId")
+      .lean();
+    if (!order) {
       return NextResponse.json({ error: "Order not found" }, { status: 404 });
     }
     if (normalizeOrderStatus(order.status) !== "completed") {
@@ -116,25 +152,49 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Ensure orderId is a valid ObjectId before using it
-    let orderIdObj: mongoose.Types.ObjectId | undefined;
-    if (orderId && mongoose.isValidObjectId(orderId)) {
-      orderIdObj = new mongoose.Types.ObjectId(orderId);
+    const productIdObject = productId ? new mongoose.Types.ObjectId(productId) : undefined;
+    if (
+      productIdObject &&
+      !order.items.some((item) => toStr(item.productId) === productIdObject.toString())
+    ) {
+      return NextResponse.json({ error: "That product was not part of this order" }, { status: 400 });
     }
 
-    // Create the review
-    const review = await Review.create({
-      customerId: new mongoose.Types.ObjectId(customerId),
-      shopId: new mongoose.Types.ObjectId(shopId),
-      productId: productId ? new mongoose.Types.ObjectId(productId) : undefined,
-      orderId: orderIdObj,
-      rating: Math.min(5, Math.max(1, rating)),
-      comment: comment || "",
-    });
+    let review;
+    try {
+      review = await Review.create({
+        customerId: new mongoose.Types.ObjectId(session.id),
+        shopId: order.shopId,
+        productId: productIdObject,
+        orderId: order._id,
+        rating,
+        comment: comment?.trim() || "",
+      });
+    } catch (error) {
+      if (isDuplicateKeyError(error)) {
+        const existingReview = await Review.findOne({ orderId: order._id })
+          .select("rating comment createdAt")
+          .lean();
+        if (existingReview) {
+          return NextResponse.json(
+            {
+              review: {
+                id: existingReview._id.toString(),
+                rating: existingReview.rating,
+                comment: existingReview.comment || "",
+                createdAt: existingReview.createdAt,
+              },
+            },
+            { status: 200 }
+          );
+        }
+      }
+      throw error;
+    }
 
     // Update shop's totalReviews and recalculate average rating
     const allShopReviews = await Review.find({
-      shopId: new mongoose.Types.ObjectId(shopId),
+      shopId: order.shopId,
     })
       .select("rating")
       .lean();
@@ -144,38 +204,33 @@ export async function POST(request: NextRequest) {
         ? allShopReviews.reduce((sum, r) => sum + r.rating, 0) / allShopReviews.length
         : 0;
 
-    await Shop.findByIdAndUpdate(shopId, {
+    await Shop.findByIdAndUpdate(order.shopId, {
       totalReviews: allShopReviews.length,
       rating: Math.round(avgRating * 10) / 10,
     });
 
-    // Update product rating if productId provided
-    if (productId) {
-      const productReviews = await Review.find({
-        productId: new mongoose.Types.ObjectId(productId),
-      })
+    if (productIdObject) {
+      const productReviews = await Review.find({ productId: productIdObject })
         .select("rating")
         .lean();
-
       const productAvg =
         productReviews.length > 0
           ? productReviews.reduce((sum, r) => sum + r.rating, 0) / productReviews.length
           : 5;
-
-      await Product.findByIdAndUpdate(productId, {
+      await Product.findByIdAndUpdate(productIdObject, {
         rating: Math.round(productAvg * 10) / 10,
         reviews: productReviews.length,
       });
     }
 
     // Notify shop owner about the review
-    const shop = await Shop.findById(shopId).select("ownerId name").lean();
+    const shop = await Shop.findById(order.shopId).select("ownerId name").lean();
     if (shop) {
       await createNotification({
         userId: toStr(shop.ownerId),
         type: "review",
         title: "New review on your shop ⭐",
-        message: `${rating}/5 stars${comment ? ': "' + comment.slice(0, 60) + '"' : ""}`,
+        message: `${rating}/5 stars${review.comment ? ': "' + review.comment.slice(0, 60) + '"' : ""}`,
         actionUrl: "/shop/feed",
       });
     }
@@ -183,14 +238,17 @@ export async function POST(request: NextRequest) {
     invalidateCache("shops:");
     invalidateCache("products:");
 
-    return NextResponse.json({
-      review: {
-        id: review._id.toString(),
-        rating: review.rating,
-        comment: review.comment,
-        createdAt: review.createdAt,
+    return NextResponse.json(
+      {
+        review: {
+          id: review._id.toString(),
+          rating: review.rating,
+          comment: review.comment,
+          createdAt: review.createdAt,
+        },
       },
-    }, { status: 201 });
+      { status: 201 }
+    );
   } catch (error) {
     console.error("Reviews POST error:", error);
     return NextResponse.json({ error: "Failed to submit review" }, { status: 500 });

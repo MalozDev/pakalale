@@ -45,8 +45,7 @@ export function clearSessionCookie(request: NextRequest, response: NextResponse)
  * The verified caller, or null. The role comes from the database so a deleted
  * account or a changed role takes effect immediately.
  */
-export async function getSessionUser(request: NextRequest): Promise<SessionUser | null> {
-  const token = request.cookies.get(SESSION_COOKIE)?.value;
+export async function getSessionUserFromToken(token?: string): Promise<SessionUser | null> {
   if (!token) return null;
 
   let userId: string | undefined;
@@ -60,4 +59,8 @@ export async function getSessionUser(request: NextRequest): Promise<SessionUser 
   await connectToDatabase();
   const user = await User.findById(userId).select("role").lean();
   return user ? { id: userId, role: user.role } : null;
+}
+
+export async function getSessionUser(request: NextRequest): Promise<SessionUser | null> {
+  return getSessionUserFromToken(request.cookies.get(SESSION_COOKIE)?.value);
 }

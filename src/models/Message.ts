@@ -42,6 +42,7 @@ export interface IChat extends Document {
   _id: mongoose.Types.ObjectId;
   type: "general";
   participants: mongoose.Types.ObjectId[];
+  archivedBy?: mongoose.Types.ObjectId[];
   lastMessage?: mongoose.Types.ObjectId;
   lastMessageTime: Date;
   isActive: boolean;
@@ -53,6 +54,7 @@ const ChatSchema = new Schema<IChat>(
   {
     type: { type: String, enum: ["general"], default: "general" },
     participants: [{ type: Schema.Types.ObjectId, ref: "User", required: true }],
+    archivedBy: [{ type: Schema.Types.ObjectId, ref: "User" }],
     lastMessage: { type: Schema.Types.ObjectId, ref: "Message" },
     lastMessageTime: { type: Date, default: Date.now },
     isActive: { type: Boolean, default: true },

@@ -1,7 +1,6 @@
 "use client";
 
-import { useState, useRef, useCallback } from "react";
-import { useRouter } from "next/navigation";
+import { useState, useRef, useCallback, useEffect } from "react";
 import { Search, MessageSquare, Filter, Inbox, Check, CheckCheck, Trash2 } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Input } from "@/components/ui/input";
@@ -34,27 +33,42 @@ function formatLastMessage(content?: string, type?: string): string {
 interface ChatListSimpleProps {
   userId: string;
   onChatSelect: (chat: ChatData) => void;
-  onNewChat: () => void;
-  onBack?: () => void;
+  onNewChat?: () => void;
 }
 
 export default function ChatListSimple({
   userId,
   onChatSelect,
   onNewChat,
-  onBack,
 }: ChatListSimpleProps) {
-  const router = useRouter();
   const { user } = useAuthStore();
   const profileBase = user?.role === "shop_owner" ? "/shop/profile" : "/customer/profile";
   const [searchQuery, setSearchQuery] = useState("");
   const [showUnreadOnly, setShowUnreadOnly] = useState(false);
-  const { data, loading } = useChats(userId);
+  const { data, loading, refetch } = useChats(userId);
   const onlineUserIds = useOnlineStore((s) => s.onlineUserIds);
   const typingUsers = useTypingStore((s) => s.typingUsers);
 
   const allChats = data?.chats || [];
   const totalUnread = data?.totalUnread || 0;
+
+  useEffect(() => {
+    if (!userId) return;
+
+    const refresh = () => {
+      if (document.visibilityState === "visible") void refetch();
+    };
+    refresh();
+    const interval = setInterval(refresh, 10_000);
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  }, [refetch, userId]);
 
   // Swipe-to-delete
   const [swipedChatId, setSwipedChatId] = useState<string | null>(null);
@@ -77,19 +91,20 @@ export default function ChatListSimple({
     }
   }, []);
 
-  const handleDeleteChat = async (chatId: string) => {
+  const handleArchiveChat = async (chatId: string) => {
     if (deleting) return;
     setDeleting(true);
     try {
-      await fetch("/api/chat", {
+      const response = await fetch("/api/chat", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action: "archive", chatId, userId }),
       });
+      if (!response.ok) throw new Error(`Failed to archive chat (${response.status})`);
       setSwipedChatId(null);
-      window.location.reload();
+      await refetch();
     } catch (e) {
-      console.error("Failed to delete chat:", e);
+      console.error("Failed to archive chat:", e);
     } finally {
       setDeleting(false);
     }
@@ -105,7 +120,8 @@ export default function ChatListSimple({
           ?.toLowerCase()
           .includes(searchQuery.toLowerCase())
     )
-    .filter((chat) => !showUnreadOnly || (chat.unreadCount ?? 0) > 0);
+    .filter((chat) => !showUnreadOnly || (chat.unreadCount ?? 0) > 0)
+    .sort((a, b) => new Date(b.lastMessageTime).getTime() - new Date(a.lastMessageTime).getTime());
 
   return (
     <div className="flex flex-col h-full bg-background">
@@ -120,9 +136,16 @@ export default function ChatListSimple({
               </Badge>
             )}
           </div>
-          <Button size="sm" onClick={onNewChat} className="bg-primary text-primary-foreground hover:bg-primary/90">
-            <MessageSquare className="h-4 w-4" />
-          </Button>
+          {onNewChat && (
+            <Button
+              size="sm"
+              onClick={onNewChat}
+              aria-label="Start a new chat"
+              className="bg-primary text-primary-foreground hover:bg-primary/90"
+            >
+              <MessageSquare className="h-4 w-4" />
+            </Button>
+          )}
         </div>
 
         {/* Search + Unread filter */}
@@ -176,7 +199,7 @@ export default function ChatListSimple({
                   {isSwiped && (
                     <div className="absolute inset-y-0 right-0 flex items-center">
                       <button
-                        onClick={(e) => { e.stopPropagation(); handleDeleteChat(chat.id); }}
+                        onClick={(e) => { e.stopPropagation(); handleArchiveChat(chat.id); }}
                         disabled={deleting}
                         className="h-full w-16 bg-destructive flex items-center justify-center text-white"
                       >
