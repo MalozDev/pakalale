@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import toast from "react-hot-toast";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
+import MarketplaceImage from "@/components/MarketplaceImage";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import VerifiedBadge from "@/components/VerifiedBadge";
@@ -374,7 +375,7 @@ export default function PostDetailView({ postId }: PostDetailViewProps) {
               <div className="flex items-center gap-3">
                 <div className="flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-muted">
                   {product.image ? (
-                    <img src={product.image} alt="" className="h-full w-full object-cover" loading="lazy" />
+                    <MarketplaceImage src={product.image} alt="" className="h-full w-full" fit="cover" />
                   ) : (
                     <ShoppingBag className="h-6 w-6 text-muted-foreground" />
                   )}

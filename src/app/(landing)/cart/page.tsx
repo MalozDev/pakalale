@@ -10,6 +10,7 @@ import { useHydrated } from "@/hooks/useHydrated";
 import { cartItemCount, cartSubtotal, useCartStore } from "@/store/cartStore";
 import { useAuthStore } from "@/store/authStore";
 import { formatKwacha } from "@/lib/product";
+import MarketplaceImage from "@/components/MarketplaceImage";
 
 export default function StoreCartPage() {
   const router = useRouter();
@@ -56,7 +57,7 @@ export default function StoreCartPage() {
               <div key={line.productId} className="flex gap-3 rounded-2xl border border-border bg-card p-3">
                 <div className="flex h-[72px] w-[72px] shrink-0 items-center justify-center overflow-hidden rounded-xl bg-muted">
                   {line.image ? (
-                    <img src={line.image} alt="" className="h-full w-full object-cover" />
+                    <MarketplaceImage src={line.image} alt="" className="h-full w-full" fit="cover" />
                   ) : (
                     <ShoppingBag className="h-6 w-6 text-muted-foreground" />
                   )}

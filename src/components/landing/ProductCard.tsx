@@ -8,6 +8,7 @@ import { formatKwacha, isProductVideo, productDiscount, productImages, productSh
 import { productPlaceholder } from "@/lib/placeholders";
 import { cn } from "@/lib/utils";
 import type { ProductData } from "@/hooks/useApi";
+import MarketplaceImage from "@/components/MarketplaceImage";
 import { getCategoryIcon } from "./categoryIcon";
 
 interface ProductCardProps {
@@ -87,20 +88,21 @@ export default function ProductCard({ product, onOpen, onAddToCart, className, c
                   playsInline
                   preload="metadata"
                   onError={() => setFailedImageCount((count) => count + 1)}
-                  className="h-full w-full object-cover"
+                  className="h-full w-full object-contain"
                 />
                 <span aria-hidden="true" className="absolute bottom-2 right-2 flex h-7 w-7 items-center justify-center rounded-full bg-black/65 text-white">
                   <Play className="h-3.5 w-3.5 fill-current" />
                 </span>
               </>
             ) : (
-              <img
+              <MarketplaceImage
                 src={image}
                 alt=""
-                loading="eager"
-                decoding="async"
+                loading="lazy"
+                fit="contain"
                 onError={() => setFailedImageCount((count) => count + 1)}
-                className="h-full w-full object-contain transition-transform duration-300 group-hover:scale-[1.03]"
+                naturalAspectRatio={false}
+                className="absolute inset-0 h-full w-full"
               />
             )
           ) : (

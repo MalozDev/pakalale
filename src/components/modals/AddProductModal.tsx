@@ -15,11 +15,11 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { useUpload } from "@/hooks/useUpload";
 import UploadProgressBar from "@/components/UploadProgressBar";
-import { Plus, Upload, X, Loader2, ImageIcon } from "lucide-react";
+import { Plus, Upload, Loader2, ImageIcon } from "lucide-react";
 import toast from "react-hot-toast";
 import { createProduct, type ProductData } from "@/hooks/useApi";
-import { isProductVideo } from "@/lib/product";
 import ImageViewerModal from "@/components/ImageViewerModal";
+import MediaCollage from "@/components/MediaCollage";
 
 interface AddProductModalProps {
   shopId: string;
@@ -172,40 +172,13 @@ export default function AddProductModal({
           <div className="space-y-2">
             <Label className="text-xs">Product Images</Label>
             <div className="flex flex-col gap-2">
-              {images.length > 0 && (
-                images.length === 1 ? (
-                  <div className="w-full h-48 bg-muted rounded-lg overflow-hidden cursor-pointer relative group" onClick={() => { setViewerIndex(0); setViewerOpen(true); }}>
-                    {isProductVideo(images[0]) ? (
-                      <video src={images[0]} className="w-full h-full object-cover" autoPlay loop muted playsInline preload="metadata" />
-                    ) : (
-                      <img src={images[0]} alt="Product 1" className="w-full h-full object-cover" loading="lazy" />
-                    )}
-                    <button type="button" onClick={(e) => { e.stopPropagation(); removeImage(0); }} className="absolute top-2 right-2 p-1.5 bg-black/60 text-white rounded-full opacity-0 group-hover:opacity-100 transition-opacity">
-                      <X className="h-4 w-4" />
-                    </button>
-                  </div>
-                ) : (
-                  <div className="w-full h-48 grid grid-cols-2 gap-1 rounded-lg overflow-hidden">
-                    {images.slice(0, 2).map((img, i) => (
-                      <div key={i} className="relative bg-muted cursor-pointer aspect-square h-full group" onClick={() => { setViewerIndex(i); setViewerOpen(true); }}>
-                        {isProductVideo(img) ? (
-                          <video src={img} className="w-full h-full object-cover" autoPlay loop muted playsInline preload="metadata" />
-                        ) : (
-                          <img src={img} alt={`Product ${i + 1}`} className="w-full h-full object-cover" loading="lazy" />
-                        )}
-                        <button type="button" onClick={(e) => { e.stopPropagation(); removeImage(i); }} className="absolute top-2 right-2 p-1 bg-black/60 text-white rounded-full opacity-0 group-hover:opacity-100 transition-opacity">
-                          <X className="h-4 w-4" />
-                        </button>
-                        {i === 1 && images.length > 2 && (
-                          <div className="absolute inset-0 bg-black/50 flex items-center justify-center pointer-events-none">
-                            <span className="text-white text-lg font-bold">+{images.length - 2}</span>
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )
-              )}
+              <MediaCollage
+                items={images}
+                alt="Product image"
+                maxHeightVh={35}
+                onSelect={(index) => { setViewerIndex(index); setViewerOpen(true); }}
+                onRemove={removeImage}
+              />
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}

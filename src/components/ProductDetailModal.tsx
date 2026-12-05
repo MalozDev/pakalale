@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import { cloudflareStreamPlayerUrl, isProductVideo, productDiscount } from "@/lib/product";
-import ImageWithFallback from "@/components/ImageWithFallback";
+import MarketplaceImage from "@/components/MarketplaceImage";
 import ImageViewerModal from "@/components/ImageViewerModal";
 import { productPlaceholder } from "@/lib/placeholders";
 import type { ProductData } from "@/hooks/useApi";
@@ -104,7 +104,7 @@ export default function ProductDetailModal({
 
         {/* Image Slider */}
         <div
-          className="relative shrink-0 bg-muted aspect-[4/3] overflow-hidden touch-pan-y"
+          className="relative flex shrink-0 justify-center overflow-hidden touch-pan-y"
           onTouchStart={handleTouchStart}
           onTouchEnd={handleTouchEnd}
         >
@@ -115,10 +115,10 @@ export default function ProductDetailModal({
                 title={`${product.name} video`}
                 allow="accelerometer; gyroscope; autoplay; encrypted-media; picture-in-picture;"
                 allowFullScreen
-                className="h-full w-full"
+                className="aspect-video w-full"
               />
             ) : (
-              <video src={images[imageIndexInRange]} className="w-full h-full object-cover" controls playsInline preload="metadata" />
+              <video src={images[imageIndexInRange]} className="w-full max-h-[55vh] object-contain" controls playsInline preload="metadata" />
             )
           ) : (
                 <button
@@ -132,14 +132,14 @@ export default function ProductDetailModal({
                     setViewerOpen(true);
                   }}
                   aria-label={`View ${product.name} image ${imageIndexInRange + 1} full screen`}
-                  className="absolute inset-0 z-0 h-full w-full cursor-zoom-in p-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
+                  className="relative z-0 flex w-full cursor-zoom-in justify-center p-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary"
                 >
-                  <ImageWithFallback
+                  <MarketplaceImage
                     src={images[imageIndexInRange]}
                     fallbackSrc={fallbackImage}
                     alt=""
-                    className="h-full w-full object-cover"
-                    loading="lazy"
+                    maxHeightVh={55}
+                    loading="eager"
                   />
                 </button>
           )}

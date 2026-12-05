@@ -13,20 +13,8 @@ import { useProducts, updateProduct, deleteProduct, type ProductData } from "@/h
 import AddProductModal from "@/components/modals/AddProductModal";
 import EditProductModal from "@/components/modals/EditProductModal";
 import ImageViewerModal from "@/components/ImageViewerModal";
-import ImageWithFallback from "@/components/ImageWithFallback";
+import MediaCollage from "@/components/MediaCollage";
 import { productPlaceholder } from "@/lib/placeholders";
-
-const VIDEO_EXTENSIONS = ["mp4", "webm", "mov", "avi", "mkv"];
-function isVideoUrl(url: string): boolean {
-  try {
-    const ext = url.split(".").pop()?.split("?")[0]?.toLowerCase();
-    if (ext && VIDEO_EXTENSIONS.includes(ext)) return true;
-    if (url.includes("/video/upload/")) return true;
-    return false;
-  } catch {
-    return false;
-  }
-}
 
 export default function ProductsPage() {
   const router = useRouter();
@@ -132,48 +120,21 @@ export default function ProductsPage() {
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
-            {products.map((product) => (
+            {products.map((product) => {
+              const fallback = productPlaceholder(product.category, product.id);
+              const images = product.images?.length ? product.images : [fallback];
+              return (
               <Card key={product.id} className="bg-card border-border hover:border-primary/20 transition-colors">
                 <CardContent className="p-3">
                   {/* Product image or placeholder */}
                   <div className="mb-2 relative">
-                    {product.images && product.images.length > 0 ? (
-                      product.images.length === 1 ? (
-                        <div className="aspect-[4/3] w-full bg-muted rounded-lg overflow-hidden cursor-pointer" onClick={(e) => { e.stopPropagation(); openViewer(product.images!, 0); }}>
-                          {isVideoUrl(product.images[0]) ? (
-                            <video src={product.images[0]} className="w-full h-full object-cover" autoPlay loop muted playsInline preload="metadata" />
-                          ) : (
-                            <ImageWithFallback src={product.images[0]} fallbackSrc={productPlaceholder(product.category, product.id)} alt={product.name} className="w-full h-full object-contain p-2" loading="lazy" />
-                          )}
-                        </div>
-                      ) : (
-                        <div className="aspect-[4/3] grid grid-cols-2 gap-0.5 rounded-lg overflow-hidden">
-                          {product.images.slice(0, 2).map((img, i) => (
-                            <div key={i} className="relative flex h-full items-center justify-center bg-muted cursor-pointer" onClick={(e) => { e.stopPropagation(); openViewer(product.images!, i); }}>
-                              {isVideoUrl(img) ? (
-                                <video src={img} className="w-full h-full object-cover" autoPlay loop muted playsInline preload="metadata" />
-                              ) : (
-                                <ImageWithFallback src={img} fallbackSrc={productPlaceholder(product.category, `${product.id}-${i}`)} alt={product.name} className="w-full h-full object-contain p-2" loading="lazy" />
-                              )}
-                              {i === 1 && product.images!.length > 2 && (
-                                <div className="absolute inset-0 bg-black/50 flex items-center justify-center">
-                                  <span className="text-white text-lg font-bold">+{product.images!.length - 2}</span>
-                                </div>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )
-                    ) : (
-                      <button
-                        type="button"
-                        aria-label={`View ${product.name} placeholder image full screen`}
-                        className="mb-2 block h-32 w-full cursor-zoom-in overflow-hidden rounded-lg bg-muted/50"
-                        onClick={(event) => { event.stopPropagation(); openViewer([productPlaceholder(product.category, product.id)], 0); }}
-                      >
-                        <ImageWithFallback src={undefined} fallbackSrc={productPlaceholder(product.category, product.id)} alt={product.name} className="w-full h-full object-cover" />
-                      </button>
-                    )}
+                    <MediaCollage
+                      items={images}
+                      alt={`${product.name} image`}
+                      fallbackSrc={fallback}
+                      maxHeightVh={35}
+                      onSelect={(index) => openViewer(images, index)}
+                    />
                   </div>
                   <div className="flex items-start justify-between mb-2">
                     <div className="min-w-0 flex-1">
@@ -216,7 +177,8 @@ export default function ProductsPage() {
                   </div>
                 </CardContent>
               </Card>
-            ))}
+              );
+            })}
           </div>
         )}
       </main>

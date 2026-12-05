@@ -1,8 +1,9 @@
 "use client";
 
 import { useState } from "react";
-import ImageWithFallback from "@/components/ImageWithFallback";
+import MarketplaceImage from "@/components/MarketplaceImage";
 import ImageViewerModal from "@/components/ImageViewerModal";
+import MediaCollage from "@/components/MediaCollage";
 import { isProductVideo } from "@/lib/product";
 
 interface PostMediaProps {
@@ -27,37 +28,21 @@ export default function PostMedia({ images }: PostMediaProps) {
           type="button"
           onClick={() => open(0)}
           aria-label="Open media"
-          className="relative mt-3 block w-full aspect-[4/3] overflow-hidden rounded-lg bg-muted"
+          className="relative mt-3 block w-full overflow-hidden rounded-lg bg-muted"
         >
           {isProductVideo(images[0]) ? (
-            <video src={images[0]} className="absolute inset-0 h-full w-full object-cover" controls playsInline preload="metadata" />
+            <video src={images[0]} className="w-full max-h-[60vh] object-contain" controls playsInline preload="metadata" />
           ) : (
-            <ImageWithFallback src={images[0]} alt="Post media" className="absolute inset-0 h-full w-full object-cover" />
+            <MarketplaceImage src={images[0]} alt="Post media" className="w-full" />
           )}
         </button>
       ) : (
-        <div className="mt-3 grid grid-cols-2 gap-0.5 overflow-hidden rounded-lg">
-          {images.slice(0, 4).map((image, index) => (
-            <button
-              key={`${image}-${index}`}
-              type="button"
-              onClick={() => open(index)}
-              aria-label={`Open media ${index + 1}`}
-              className="relative aspect-square bg-muted"
-            >
-              {isProductVideo(image) ? (
-                <video src={image} className="h-full w-full object-cover" muted preload="metadata" />
-              ) : (
-                <ImageWithFallback src={image} alt="Post media" className="h-full w-full object-cover" />
-              )}
-              {index === 3 && images.length > 4 && (
-                <span className="absolute inset-0 flex items-center justify-center bg-black/50 text-lg font-bold text-white">
-                  +{images.length - 4}
-                </span>
-              )}
-            </button>
-          ))}
-        </div>
+        <MediaCollage
+          items={images}
+          alt="Post media"
+          className="mt-3"
+          onSelect={open}
+        />
       )}
 
       <ImageViewerModal

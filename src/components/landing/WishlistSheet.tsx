@@ -16,6 +16,7 @@ import { cartLineFromProduct } from "@/lib/cart";
 import { formatKwacha, productImage } from "@/lib/product";
 import { useCartStore } from "@/store/cartStore";
 import { useWishlistStore } from "@/store/wishlistStore";
+import MarketplaceImage from "@/components/MarketplaceImage";
 
 export default function WishlistSheet({
   open,
@@ -68,7 +69,7 @@ export default function WishlistSheet({
                   <div key={product.id} className="flex gap-3 rounded-xl border border-border bg-card p-2.5">
                     <div className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-muted">
                       {image ? (
-                        <img src={image} alt="" className="h-full w-full object-cover" />
+                        <MarketplaceImage src={image} alt="" className="h-full w-full" fit="cover" />
                       ) : (
                         <ShoppingBag className="h-5 w-5 text-muted-foreground" />
                       )}

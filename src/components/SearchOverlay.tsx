@@ -18,6 +18,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import VerifiedBadge from "./VerifiedBadge";
 import { cn } from "@/lib/utils";
 import type { ProductData } from "@/hooks/useApi";
+import MarketplaceImage from "@/components/MarketplaceImage";
 
 // ── Types ──
 interface SearchResult {
@@ -574,7 +575,7 @@ export default function SearchOverlay({ isOpen, onClose }: SearchOverlayProps) {
                   <div className="flex gap-2 overflow-x-auto">
                     {demandPhotos.map((img, i) => (
                       <div key={i} className="relative shrink-0">
-                        <img src={img} className="h-16 w-16 object-cover rounded-lg" alt="" />
+                        <MarketplaceImage src={img} className="h-16 w-16 rounded-lg" alt="" fit="cover" />
                         <button onClick={() => setDemandPhotos((prev) => prev.filter((_, idx) => idx !== i))}
                           className="absolute -top-1 -right-1 bg-background/80 rounded-full p-0.5">
                           <X className="h-3 w-3" />

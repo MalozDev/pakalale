@@ -1,13 +1,13 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import Image from "next/image";
 import { ArrowLeft, Minus, Plus, ShoppingBag, ShoppingCart, Trash2 } from "lucide-react";
 import Header from "@/components/Header";
 import { Button } from "@/components/ui/button";
 import { useHydrated } from "@/hooks/useHydrated";
 import { formatKwacha } from "@/lib/product";
 import { cartItemCount, cartSubtotal, useCartStore } from "@/store/cartStore";
+import MarketplaceImage from "@/components/MarketplaceImage";
 
 export default function CustomerCartPage() {
   const router = useRouter();
@@ -46,7 +46,7 @@ export default function CustomerCartPage() {
               {lines.map((line) => (
                 <article key={line.productId} className="flex items-center gap-3 py-3">
                   <div className="flex h-16 w-16 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-muted">
-                    {line.image ? <Image src={line.image} alt="" width={64} height={64} className="h-full w-full object-cover" /> : <ShoppingBag className="h-5 w-5 text-muted-foreground" />}
+                    {line.image ? <MarketplaceImage src={line.image} alt="" className="h-full w-full" fit="cover" /> : <ShoppingBag className="h-5 w-5 text-muted-foreground" />}
                   </div>
                   <div className="min-w-0 flex-1">
                     <h2 className="line-clamp-2 text-sm font-semibold">{line.name}</h2>

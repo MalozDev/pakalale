@@ -14,22 +14,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import VerifiedBadge from "@/components/VerifiedBadge";
 import ImageViewerModal from "@/components/ImageViewerModal";
 import ImageWithFallback from "@/components/ImageWithFallback";
+import MediaCollage from "@/components/MediaCollage";
 import { useAuthStore } from "@/store/authStore";
 import { createChat } from "@/hooks/useApi";
 import { formatTimeAgo } from "@/lib/formatTime";
 import { DEFAULT_SHOP_COVER } from "@/lib/placeholders";
-
-const VIDEO_EXTENSIONS = ["mp4", "webm", "mov", "avi", "mkv"];
-function isVideoUrl(url: string): boolean {
-  try {
-    const ext = url.split(".").pop()?.split("?")[0]?.toLowerCase();
-    if (ext && VIDEO_EXTENSIONS.includes(ext)) return true;
-    if (url.includes("/video/upload/")) return true;
-    return false;
-  } catch {
-    return false;
-  }
-}
 
 interface UserProfile {
   id: string;
@@ -332,41 +321,13 @@ export default function ProfilePage() {
 
                     {/* Images */}
                     {post.images && post.images.length > 0 && (
-                      <div className="mt-3">
-                        {post.images.length === 1 ? (
-                          <div
-                            className="relative w-full aspect-[4/3] bg-muted rounded-lg overflow-hidden cursor-pointer"
-                            onClick={() => openViewer(post.images!, 0)}
-                          >
-                            {isVideoUrl(post.images[0]) ? (
-                              <video src={post.images[0]} className="absolute inset-0 w-full h-full object-cover" autoPlay loop muted playsInline preload="metadata" />
-                            ) : (
-                               <ImageWithFallback src={post.images[0]} alt="Profile post" className="absolute inset-0 w-full h-full object-cover" loading="lazy" />
-                            )}
-                          </div>
-                        ) : (
-                          <div className="grid grid-cols-2 gap-1 rounded-lg overflow-hidden">
-                            {post.images.slice(0, 2).map((img, i) => (
-                              <div
-                                key={i}
-                                className="relative bg-muted cursor-pointer aspect-square"
-                                onClick={() => openViewer(post.images!, i)}
-                              >
-                                {isVideoUrl(img) ? (
-                                  <video src={img} className="w-full h-full object-cover" autoPlay loop muted playsInline preload="metadata" />
-                                ) : (
-                                   <ImageWithFallback src={img} alt="Profile post" className="w-full h-full object-cover" />
-                                )}
-                                {i === 1 && post.images!.length > 2 && (
-                                  <div className="absolute inset-0 bg-black/50 flex items-center justify-center">
-                                    <span className="text-white text-lg font-bold">+{post.images!.length - 2}</span>
-                                  </div>
-                                )}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
+                      <MediaCollage
+                        items={post.images}
+                        alt="Profile post"
+                        className="mt-3"
+                        maxHeightVh={60}
+                        onSelect={(index) => openViewer(post.images!, index)}
+                      />
                     )}
                   </div>
 

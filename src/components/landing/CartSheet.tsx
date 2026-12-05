@@ -12,6 +12,7 @@ import {
 } from "@/components/ui/dialog";
 import { useHydrated } from "@/hooks/useHydrated";
 import { cartItemCount, cartSubtotal, useCartStore } from "@/store/cartStore";
+import MarketplaceImage from "@/components/MarketplaceImage";
 
 interface CartSheetProps {
   open: boolean;
@@ -79,7 +80,7 @@ export default function CartSheet({ open, onOpenChange, onCheckout }: CartSheetP
                 <div key={line.productId} className="flex gap-3 rounded-xl border border-border bg-card p-2.5">
                   <div className="h-16 w-16 shrink-0 overflow-hidden rounded-lg bg-muted">
                     {line.image ? (
-                      <img src={line.image} alt="" className="h-full w-full object-cover" />
+                      <MarketplaceImage src={line.image} alt="" className="h-full w-full" fit="cover" />
                     ) : (
                       <div className="flex h-full w-full items-center justify-center">
                         <ShoppingBag className="h-5 w-5 text-muted-foreground" />

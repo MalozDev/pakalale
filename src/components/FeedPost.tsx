@@ -7,10 +7,11 @@ import { toastAddedToCart, toastProductUnavailable } from "@/lib/toast";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
-import ImageWithFallback from "@/components/ImageWithFallback";
+import MarketplaceImage from "@/components/MarketplaceImage";
 import { Badge } from "@/components/ui/badge";
 import ContactModal from "./ContactModal";
 import ImageViewerModal from "./ImageViewerModal";
+import MediaCollage from "./MediaCollage";
 import VerifiedBadge from "./VerifiedBadge";
 import { cn } from "@/lib/utils";
 import { formatTimeAgo } from "@/lib/formatTime";
@@ -240,7 +241,7 @@ export default function FeedPost({
             <div className="flex items-center gap-3">
               <div className="w-14 h-14 bg-muted rounded-lg flex items-center justify-center shrink-0 overflow-hidden">
                 {post.product.image ? (
-                  <img src={post.product.image} alt="" className="h-full w-full object-cover" loading="lazy" />
+                  <MarketplaceImage src={post.product.image} alt="" className="h-full w-full" fit="cover" />
                 ) : (
                   <ShoppingBag className="h-6 w-6 text-muted-foreground" />
                 )}
@@ -278,36 +279,22 @@ export default function FeedPost({
           <div className="mt-3">
             {post.images.length === 1 ? (
               <div
-                className="relative w-full aspect-[4/3] bg-muted rounded-lg overflow-hidden cursor-pointer"
+                className="relative w-full bg-muted rounded-lg overflow-hidden cursor-pointer"
                 onClick={() => { setViewerMounted(true); setViewerIndex(0); setViewerOpen(true); }}
               >
                 {isVideoUrl(post.images[0]) ? (
-                  <video ref={videoRef} src={post.images[0]} className="absolute inset-0 w-full h-full object-cover" controls playsInline preload="metadata" />
+                  <video ref={videoRef} src={post.images[0]} className="w-full max-h-[60vh] object-contain" controls playsInline preload="metadata" />
                 ) : (
-                  <ImageWithFallback src={post.images[0]} alt="Post image" className="absolute inset-0 w-full h-full object-cover" loading="lazy" />
+                  <MarketplaceImage src={post.images[0]} alt="Post image" className="w-full" />
                 )}
               </div>
             ) : (
-              <div className="grid grid-cols-2 gap-0.5 rounded-lg overflow-hidden">
-                {post.images.slice(0, 2).map((img, i) => (
-                  <div
-                    key={i}
-                    className="relative bg-muted cursor-pointer aspect-square"
-                    onClick={() => { setViewerMounted(true); setViewerIndex(i); setViewerOpen(true); }}
-                  >
-                    {isVideoUrl(img) ? (
-                      <video src={img} className="w-full h-full object-cover" muted preload="metadata" />
-                    ) : (
-                      <ImageWithFallback src={img} alt="Post image" className="w-full h-full object-cover" loading="lazy" />
-                    )}
-                    {i === 1 && post.images!.length > 2 && (
-                      <div className="absolute inset-0 bg-black/50 flex items-center justify-center">
-                        <span className="text-white text-lg font-bold">+{post.images!.length - 2}</span>
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
+              <MediaCollage
+                items={post.images}
+                alt="Post image"
+                maxHeightVh={60}
+                onSelect={(index) => { setViewerMounted(true); setViewerIndex(index); setViewerOpen(true); }}
+              />
             )}
           </div>
         )}

@@ -3,6 +3,7 @@
 import { useState, useCallback, useRef, useEffect, type ReactNode } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { Image, MapPin, Tag, TrendingUp, Star, Loader2, X, Search, Zap, Package, Megaphone, Sparkles, Users } from "lucide-react";
+import MarketplaceImage from "@/components/MarketplaceImage";
 import { Skeleton } from "@/components/ui/skeleton";
 import FeedPost from "./FeedPost";
 import { useAuthStore } from "@/store/authStore";
@@ -475,7 +476,7 @@ export default function Feed({ authorId, afterComposer }: FeedProps) {
                       {media.type === "video" ? (
                         <video src={media.url} className="h-16 w-16 object-cover rounded-lg" muted />
                       ) : (
-                        <img src={media.url} className="h-16 w-16 object-cover rounded-lg" alt="" />
+                        <MarketplaceImage src={media.url} className="h-16 w-16 rounded-lg" alt="" fit="cover" />
                       )}
                       <button onClick={() => handleRemoveMedia(i)} className="absolute -top-1 -right-1 bg-black/60 rounded-full p-0.5"><X className="h-2.5 w-2.5 text-white" /></button>
                     </div>
@@ -632,7 +633,7 @@ export default function Feed({ authorId, afterComposer }: FeedProps) {
                   {media.type === "video" ? (
                     <video src={media.url} className="h-20 w-20 object-cover rounded-lg" muted />
                   ) : (
-                    <img src={media.url} className="h-20 w-20 object-cover rounded-lg" alt="" />
+                    <MarketplaceImage src={media.url} className="h-20 w-20 rounded-lg" alt="" fit="cover" />
                   )}
                   <button onClick={() => handleRemoveMedia(i)} className="absolute -top-1 -right-1 bg-black/60 rounded-full p-0.5"><X className="h-3 w-3 text-white" /></button>
                   {media.type === "video" && <div className="absolute bottom-1 left-1 bg-black/60 rounded px-1 text-[8px] text-white">VIDEO</div>}

@@ -17,6 +17,7 @@ import {
   Wallet,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import MarketplaceImage from "@/components/MarketplaceImage";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import Container from "@/components/landing/Container";
@@ -324,7 +325,7 @@ export default function CheckoutPage() {
                     <li key={line.productId} className="flex items-center gap-3 py-2.5">
                       <div className="flex h-14 w-14 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-muted">
                         {line.image ? (
-                          <Image src={line.image} alt="" width={56} height={56} className="h-full w-full object-cover" />
+                          <MarketplaceImage src={line.image} alt="" className="h-full w-full" fit="cover" />
                         ) : (
                           <ShoppingBag className="h-5 w-5 text-muted-foreground" />
                         )}

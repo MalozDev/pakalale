@@ -27,6 +27,7 @@ import { useCartStore } from "@/store/cartStore";
 import Container from "./Container";
 import Hero from "./Hero";
 import ProductCard from "./ProductCard";
+import MarketplaceImage from "@/components/MarketplaceImage";
 
 const TRUST_ITEMS = [
   { icon: Truck, title: "Fast & Reliable Delivery", detail: "Across Zambia" },
@@ -234,11 +235,10 @@ export default function Storefront() {
               href={categoryHref(group.label)}
               className="group flex flex-col items-center rounded-2xl bg-[#edf0f9] px-1.5 pb-3 pt-2 text-center transition-shadow hover:shadow-md"
             >
-              <img
+              <MarketplaceImage
                 src={group.image}
                 alt=""
-                loading="lazy"
-                className="aspect-[5/4] w-full object-contain transition-transform duration-200 group-hover:scale-105"
+                className="w-full"
               />
               <span className="mt-1.5 text-[11px] font-medium leading-tight text-[#0b1736] sm:text-[13px]">
                 {group.label}
