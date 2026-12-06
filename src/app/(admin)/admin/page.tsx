@@ -232,7 +232,7 @@ export default function AdminDashboard() {
           </Button>
           <Button size="sm" variant="outline" onClick={() => router.push("/admin/locations")}>
             <MapPin className="h-3.5 w-3.5 mr-1 text-brand" />
-            CBU &amp; Locations
+            Lusaka Locations
           </Button>
           <Button size="sm" variant="outline" onClick={() => router.push("/admin/transactions")}>
             <Receipt className="h-3.5 w-3.5 mr-1 text-emerald-500" />

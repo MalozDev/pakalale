@@ -1,0 +1,1044 @@
+// =====================================================================
+// Pakalale Marketplace — Prisma schema (PostgreSQL)
+// Transactional relational model. Money is stored as Decimal (NUMERIC).
+// =====================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// =====================================================================
+// ENUMS
+// =====================================================================
+
+enum UserRole {
+  Customer  @map("customer")
+  ShopOwner @map("shop_owner")
+  Admin     @map("admin")
+
+  @@map("user_role")
+}
+
+enum AdminSubRole {
+  SuperAdmin          @map("super_admin")
+  FinanceAdmin        @map("finance_admin")
+  VerificationOfficer @map("verification_officer")
+  SupportAdmin        @map("support_admin")
+
+  @@map("admin_sub_role")
+}
+
+enum UserStatus {
+  Active    @map("active")
+  Suspended @map("suspended")
+
+  @@map("user_status")
+}
+
+enum AuthTokenPurpose {
+  EmailVerification @map("email_verification")
+  PasswordReset     @map("password_reset")
+
+  @@map("auth_token_purpose")
+}
+
+enum ShopStatus {
+  Pending   @map("pending")
+  Verified  @map("verified")
+  Rejected  @map("rejected")
+  Suspended @map("suspended")
+
+  @@map("shop_status")
+}
+
+enum OrderStatus {
+  OrderPlaced         @map("order_placed")
+  Approved            @map("approved")
+  AgentAssigned       @map("agent_assigned")
+  DeliveryInProgress  @map("delivery_in_progress")
+  Delivered           @map("delivered")
+  Completed           @map("completed")
+  Cancelled           @map("cancelled")
+
+  @@map("order_status")
+}
+
+enum OrderDeliveryMethod {
+  Yango  @map("yango")
+  Indrive @map("indrive")
+  Pickup @map("pickup")
+
+  @@map("order_delivery_method")
+}
+
+enum OrderPaymentMethod {
+  AirtelMoney @map("airtel_money")
+  Cash        @map("cash")
+
+  @@map("order_payment_method")
+}
+
+enum PaymentStatus {
+  Paid     @map("paid")
+  Pending  @map("pending")
+  Failed   @map("failed")
+  Refunded @map("refunded")
+
+  @@map("payment_status")
+}
+
+enum EscrowStatus {
+  Held     @map("held")
+  Released @map("released")
+  Refunded @map("refunded")
+  Cash     @map("cash")
+  None     @map("none")
+
+  @@map("escrow_status")
+}
+
+enum PostType {
+  Promotion         @map("promotion")
+  ProductArrival    @map("product_arrival")
+  PriceDrop         @map("price_drop")
+  CustomerRequest   @map("customer_request")
+  CustomerReview    @map("customer_review")
+  ShopAnnouncement  @map("shop_announcement")
+  DemandSignal      @map("demand_signal")
+  General           @map("general")
+
+  @@map("post_type")
+}
+
+enum MessageType {
+  Text   @map("text")
+  Image  @map("image")
+  File   @map("file")
+  Voice  @map("voice")
+  System @map("system")
+
+  @@map("message_type")
+}
+
+enum SenderRole {
+  Customer  @map("customer")
+  ShopOwner @map("shop_owner")
+
+  @@map("sender_role")
+}
+
+enum NotificationType {
+  Message @map("message")
+  Like    @map("like")
+  Comment @map("comment")
+  Review  @map("review")
+  Shop    @map("shop")
+  Order   @map("order")
+  System  @map("system")
+
+  @@map("notification_type")
+}
+
+enum DemandResponseType {
+  HasProduct    @map("has_product")
+  CanRestock    @map("can_restock")
+  SimilarProduct @map("similar_product")
+
+  @@map("demand_response_type")
+}
+
+enum ProductViewSource {
+  Search         @map("search")
+  Feed           @map("feed")
+  ShopPage       @map("shop_page")
+  Direct         @map("direct")
+  Recommendation @map("recommendation")
+
+  @@map("product_view_source")
+}
+
+enum FeedEventType {
+  View    @map("view")
+  Click   @map("click")
+  Like    @map("like")
+  Comment @map("comment")
+  Share   @map("share")
+
+  @@map("feed_event_type")
+}
+
+enum AdminLogTargetType {
+  Shop     @map("shop")
+  User     @map("user")
+  Location @map("location")
+  Order    @map("order")
+  Settings @map("settings")
+  System   @map("system")
+
+  @@map("admin_log_target_type")
+}
+
+enum LocationPresenceType {
+  PhysicalPermitted  @map("physical_permitted")
+  SelectedMarketplace @map("selected_marketplace")
+  BrowsingContext    @map("browsing_context")
+
+  @@map("location_presence_type")
+}
+
+enum LocationActivityType {
+  LocationVisit  @map("location_visit")
+  ProductView    @map("product_view")
+  ShopView       @map("shop_view")
+  Search         @map("search")
+  FavoriteAdd    @map("favorite_add")
+  CartAdd        @map("cart_add")
+  CheckoutStart  @map("checkout_start")
+  OrderCompleted @map("order_completed")
+
+  @@map("location_activity_type")
+}
+
+enum ShopVerificationAction {
+  Submitted     @map("submitted")
+  Verified      @map("verified")
+  Rejected      @map("rejected")
+  InfoRequested @map("info_requested")
+  Suspended     @map("suspended")
+  Reinstated    @map("reinstated")
+
+  @@map("shop_verification_action")
+}
+
+enum LocationType {
+  Country
+  Province
+  Cluster
+  District
+  Town
+  Area
+  Campus
+
+  @@map("location_type")
+}
+
+enum LocationStatus {
+  Active
+  ComingSoon @map("coming_soon")
+  Inactive
+
+  @@map("location_status")
+}
+
+enum OutboxStatus {
+  Pending
+  Processing
+  Completed
+  Failed
+
+  @@map("outbox_status")
+}
+
+// =====================================================================
+// CORE
+// =====================================================================
+
+model User {
+  id                          String    @id @default(uuid()) @db.Uuid
+  email                       String    @unique
+  passwordHash                String?   @map("password_hash")
+  googleId                    String?   @unique @map("google_id")
+  authProvider                String    @default("email") @map("auth_provider")
+  firstName                   String    @map("first_name")
+  lastName                    String    @default("") @map("last_name")
+  avatarUrl                   String?   @map("avatar_url")
+  role                        UserRole  @default(Customer)
+  adminRole                   AdminSubRole? @map("admin_role")
+  status                      UserStatus @default(Active)
+  suspendedAt                 DateTime? @map("suspended_at")
+  suspendedReason             String? @map("suspended_reason")
+  emailVerifiedAt             DateTime? @map("email_verified_at")
+  isVerified                  Boolean   @default(false) @map("is_verified")
+  emailVerificationSentAt     DateTime? @map("email_verification_sent_at")
+  passwordChangedAt           DateTime? @map("password_changed_at")
+  location                    String?
+  phone                       String?
+  defaultAddress              String?   @map("default_address") @db.VarChar(500)
+  bio                         String?
+  latitude                    Float?
+  longitude                   Float?
+  interestedCategories        String[]  @default([]) @map("interested_categories")
+  lastActiveAt                DateTime  @default(now()) @map("last_active_at")
+  activeSeconds               Int       @default(0) @map("active_seconds")
+  createdAt                   DateTime  @default(now()) @map("created_at")
+  updatedAt                   DateTime  @updatedAt @map("updated_at")
+
+  shops              Shop[]
+  orders             Order[]
+  reviews            Review[]
+  feedPosts          FeedPost[]
+  feedComments       FeedComment[]
+  feedLikes          FeedLike[]
+  feedDislikes       FeedDislike[]
+  feedPostShares     FeedPostShare[]
+  feedCommentLikes   FeedCommentLike[]
+  feedCommentDislikes FeedCommentDislike[]
+  sentMessages       Message[]
+  chatParticipants   ChatParticipant[]
+  archivedChats      ChatArchive[]
+  messageReads       MessageRead[]
+  demandRecords      DemandRecord[]
+  searchHistory      SearchHistory[]
+  productViews       ProductView[]
+  shopViewsVisited   ShopView[]        @relation("ShopViewVisitor")
+  notifications      Notification[]
+  feedEvents         FeedEvent[]
+  adminLogs          AdminLog[]
+  updatedPlatformConfigs PlatformConfig[]
+  shopVerificationActions ShopVerificationHistory[]
+  locationActivities LocationActivity[]
+  authTokens         AuthToken[]
+
+  @@index([role])
+  @@index([lastActiveAt(sort: Desc)])
+  @@map("users")
+}
+
+model Shop {
+  id                     String   @id @default(uuid()) @db.Uuid
+  ownerId                String   @map("owner_id") @db.Uuid
+  owner                  User     @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  locationId             String?  @map("location_id") @db.Uuid
+  location               Location? @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  name                   String
+  description            String
+  status                 ShopStatus @default(Pending)
+  physicalAddress        String?  @map("physical_address")
+  businessRegistrationNumber String? @map("business_registration_number")
+  contactPhone           String   @default("") @map("contact_phone")
+  contactEmail           String   @default("") @map("contact_email")
+  contactWhatsapp        String?  @map("contact_whatsapp")
+  hours                  Json     @default("{}")
+  coverImageUrl          String?  @map("cover_image_url")
+  profileImageUrl        String?  @map("profile_image_url")
+  imagesUrl              String[] @default([]) @map("images_url")
+  specialties            String[] @default([])
+  rating                 Decimal? @db.Decimal(3, 2)
+  totalReviews           Int      @default(0) @map("total_reviews")
+  totalViews             Int      @default(0) @map("total_views")
+  totalSales             Int      @default(0) @map("total_sales")
+  totalRevenue           Decimal  @default(0) @map("total_revenue") @db.Decimal(12, 2)
+  latitude               Float?
+  longitude              Float?
+  searchableCategories   String[] @default([]) @map("searchable_categories")
+  responseRate           Decimal  @default(0) @map("response_rate") @db.Decimal(5, 2)
+  avgResponseTime        Int      @default(0) @map("avg_response_time")
+  demandScore            Decimal  @default(0) @map("demand_score") @db.Decimal(10, 2)
+  verificationDocuments  Json     @default("{}") @map("verification_documents")
+  verificationNotes      String?  @map("verification_notes")
+  infoRequestMessage     String?  @map("info_request_message")
+  infoRequestedAt        DateTime? @map("info_requested_at")
+  verifiedAt             DateTime? @map("verified_at")
+  rejectedReason         String?  @map("rejected_reason")
+  suspendedAt            DateTime? @map("suspended_at")
+  suspendedReason        String?  @map("suspended_reason")
+  createdAt              DateTime  @default(now()) @map("created_at")
+  updatedAt              DateTime  @updatedAt @map("updated_at")
+
+  products         Product[]
+  orders           Order[]
+  reviews          Review[]
+  feedPosts        FeedPost[]
+  demandResponses  DemandResponse[]
+  shopViews        ShopView[]
+  verificationHistory ShopVerificationHistory[]
+
+  @@index([ownerId])
+  @@index([status])
+  @@index([demandScore(sort: Desc)])
+  @@map("shops")
+}
+
+model Product {
+  id            String   @id @default(uuid()) @db.Uuid
+  shopId        String   @map("shop_id") @db.Uuid
+  shop          Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  name          String
+  description   String
+  price         Decimal  @db.Decimal(12, 2)
+  originalPrice Decimal? @map("original_price") @db.Decimal(12, 2)
+  discount      Decimal? @db.Decimal(5, 2)
+  imagesUrl     String[] @default([]) @map("images_url")
+  category      String
+  stock         Int      @default(0)
+  isAvailable   Boolean  @default(true) @map("is_available")
+  views         Int      @default(0)
+  rating        Decimal? @db.Decimal(3, 2)
+  reviews       Int      @default(0)
+  tags          String[] @default([])
+  brand         String?
+  color         String?
+  attributes    Json     @default("{}")
+  demandScore   Decimal  @default(0) @map("demand_score") @db.Decimal(10, 2)
+  soldCount     Int      @default(0) @map("sold_count")
+  lastSoldAt    DateTime? @map("last_sold_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+  updatedAt     DateTime  @updatedAt @map("updated_at")
+
+  orderItems       OrderItem[]
+  reviewRecords    Review[]
+  feedPosts        FeedPost[]
+  demandResponses  DemandResponse[]
+  productViews     ProductView[]
+
+  @@index([shopId])
+  @@index([category])
+  @@index([isAvailable, shopId])
+  @@index([soldCount(sort: Desc)])
+  @@map("products")
+}
+
+// =====================================================================
+// ORDERS (transactional core)
+// =====================================================================
+
+model Order {
+  id                          String             @id @default(uuid()) @db.Uuid
+  customerId                  String             @map("customer_id") @db.Uuid
+  customer                    User               @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  shopId                      String             @map("shop_id") @db.Uuid
+  shop                        Shop               @relation(fields: [shopId], references: [id], onDelete: Restrict)
+  status                      OrderStatus        @default(OrderPlaced)
+  deliveryMethod              OrderDeliveryMethod @default(Pickup) @map("delivery_method")
+  subtotal                    Decimal            @db.Decimal(12, 2)
+  deliveryFee                 Decimal            @default(0) @map("delivery_fee") @db.Decimal(12, 2)
+  total                       Decimal            @db.Decimal(12, 2)
+  paymentMethod               OrderPaymentMethod @default(Cash) @map("payment_method")
+  paymentStatus               PaymentStatus?     @map("payment_status")
+  commissionAmount            Decimal?           @map("commission_amount") @db.Decimal(12, 2)
+  commissionRate              Decimal?           @map("commission_rate") @db.Decimal(5, 4)
+  locationId                  String?            @map("location_id") @db.Uuid
+  location                    Location?          @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  locationSlug                String?            @map("location_slug")
+  adminNotes                  String?            @map("admin_notes")
+  customerPhone               String?            @map("customer_phone") @db.VarChar(40)
+  deliveryAddress             String?            @map("delivery_address") @db.VarChar(500)
+  notes                       String?            @db.VarChar(1000)
+  saleRecordedAt              DateTime?          @map("sale_recorded_at")
+  reservationExpiresAt        DateTime?          @map("reservation_expires_at")
+  inventoryRestockedAt        DateTime?          @map("inventory_restocked_at")
+
+  // Delivery agent details are stored as columns for transactional updates.
+  deliveryAgentName           String?            @map("delivery_agent_name")
+  deliveryAgentPhone          String?            @map("delivery_agent_phone")
+  deliveryAgentVehicle        String?            @map("delivery_agent_vehicle")
+  deliveryAgentPlate          String?            @map("delivery_agent_plate")
+  deliveryAgentLat            Float?             @map("delivery_agent_lat")
+  deliveryAgentLng            Float?             @map("delivery_agent_lng")
+  deliveryAgentLocationUpdatedAt DateTime?        @map("delivery_agent_location_updated_at")
+  deliveryAgentTrackingToken  String?            @unique @map("delivery_agent_tracking_token")
+
+  // Customer live location (pickup orders)
+  customerLocationLat         Float?             @map("customer_location_lat")
+  customerLocationLng         Float?             @map("customer_location_lng")
+  customerLocationUpdatedAt   DateTime?          @map("customer_location_updated_at")
+
+  createdAt                   DateTime           @default(now()) @map("created_at")
+  updatedAt                   DateTime           @updatedAt @map("updated_at")
+
+  items          OrderItem[]
+  delivery       OrderDelivery?
+  escrow         OrderEscrow?
+  reviews        Review[]
+
+  @@index([customerId])
+  @@index([shopId])
+  @@index([status])
+  @@index([createdAt(sort: Desc)])
+  @@index([saleRecordedAt(sort: Desc)])
+  @@index([locationSlug, createdAt(sort: Desc)])
+  @@index([status, reservationExpiresAt])
+  @@map("orders")
+}
+
+model OrderItem {
+  id          String  @id @default(uuid()) @db.Uuid
+  orderId     String  @map("order_id") @db.Uuid
+  order       Order   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId   String  @map("product_id") @db.Uuid
+  product     Product @relation(fields: [productId], references: [id], onDelete: Restrict)
+  quantity    Int
+  unitPrice   Decimal @map("unit_price") @db.Decimal(12, 2)
+  productName String  @map("product_name")
+
+  @@unique([orderId, productId])
+  @@index([productId])
+  @@map("order_items")
+}
+
+model OrderDelivery {
+  id            String               @id @default(uuid()) @db.Uuid
+  orderId       String               @unique @map("order_id") @db.Uuid
+  order         Order                @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  provider      OrderDeliveryMethod
+  externalId    String?              @map("external_id")
+  quoteId       String?              @map("quote_id")
+  stage         String               @default("quoted")
+  fee           Decimal              @default(0) @db.Decimal(12, 2)
+  distanceKm    Decimal?             @map("distance_km") @db.Decimal(8, 2)
+  etaMinutes    Int?                 @map("eta_minutes")
+  currency      String               @default("ZMW")
+  trackingUrl   String?              @map("tracking_url")
+  pickupLat     Decimal?             @map("pickup_lat") @db.Decimal(9, 6)
+  pickupLng     Decimal?             @map("pickup_lng") @db.Decimal(9, 6)
+  dropoffLat    Decimal?             @map("dropoff_lat") @db.Decimal(9, 6)
+  dropoffLng    Decimal?             @map("dropoff_lng") @db.Decimal(9, 6)
+  bookedAt      DateTime?            @map("booked_at")
+  dispatchedAt  DateTime?            @map("dispatched_at")
+  deliveredAt   DateTime?            @map("delivered_at")
+  cancelledAt   DateTime?            @map("cancelled_at")
+  lastSyncedAt  DateTime?            @map("last_synced_at")
+  isMock        Boolean              @default(false) @map("is_mock")
+  errorMessage  String?              @map("error_message") @db.VarChar(300)
+
+  @@index([provider])
+  @@index([stage])
+  @@map("order_delivery")
+}
+
+model OrderEscrow {
+  id            String       @id @default(uuid()) @db.Uuid
+  orderId       String       @unique @map("order_id") @db.Uuid
+  order         Order        @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  status        EscrowStatus @default(None)
+  amount        Decimal      @db.Decimal(12, 2)
+  goodsAmount   Decimal      @map("goods_amount") @db.Decimal(12, 2)
+  deliveryFee   Decimal      @default(0) @map("delivery_fee") @db.Decimal(12, 2)
+  shopPayout    Decimal?     @map("shop_payout") @db.Decimal(12, 2)
+  courierPayout Decimal?     @map("courier_payout") @db.Decimal(12, 2)
+  reference     String?      @unique
+  heldAt        DateTime?    @map("held_at")
+  releasedAt    DateTime?    @map("released_at")
+  refundedAt    DateTime?    @map("refunded_at")
+
+  @@index([status])
+  @@map("order_escrow")
+}
+
+// =====================================================================
+// REVIEWS
+// =====================================================================
+
+model Review {
+  id         String   @id @default(uuid()) @db.Uuid
+  customerId String   @map("customer_id") @db.Uuid
+  customer   User     @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  shopId     String   @map("shop_id") @db.Uuid
+  shop       Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  productId  String?  @map("product_id") @db.Uuid
+  product    Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  orderId    String   @unique @map("order_id") @db.Uuid
+  order      Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  rating     Int
+  comment    String?
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([shopId, createdAt(sort: Desc)])
+  @@index([customerId, createdAt(sort: Desc)])
+  @@map("reviews")
+}
+
+// =====================================================================
+// COMMUNITY / FEED
+// =====================================================================
+
+model FeedPost {
+  id               String    @id @default(uuid()) @db.Uuid
+  authorId         String    @map("author_id") @db.Uuid
+  author           User      @relation(fields: [authorId], references: [id], onDelete: Cascade)
+  relatedShopId    String?   @map("related_shop_id") @db.Uuid
+  relatedShop      Shop?     @relation(fields: [relatedShopId], references: [id], onDelete: SetNull)
+  relatedProductId String?   @map("related_product_id") @db.Uuid
+  relatedProduct   Product?  @relation(fields: [relatedProductId], references: [id], onDelete: SetNull)
+  content          String
+  imagesUrl        String[]  @default([]) @map("images_url")
+  likesCount       Int       @default(0) @map("likes_count")
+  dislikesCount    Int       @default(0) @map("dislikes_count")
+  commentsCount    Int       @default(0) @map("comments_count")
+  shares           Int       @default(0)
+  productSnapshot  Json?     @map("product_snapshot")
+  isPromotion      Boolean   @default(false) @map("is_promotion")
+  postType         PostType  @default(General) @map("post_type")
+  autoGenerated    Boolean   @default(false) @map("auto_generated")
+  rankScore        Decimal   @default(0) @map("rank_score") @db.Decimal(10, 2)
+  locationId       String?   @map("location_id") @db.Uuid
+  location         Location? @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  comments   FeedComment[]
+  likes      FeedLike[]
+  dislikes   FeedDislike[]
+  sharedBy   FeedPostShare[]
+  feedEvents FeedEvent[]
+
+  @@index([authorId, createdAt(sort: Desc)])
+  @@index([postType, createdAt(sort: Desc)])
+  @@index([isPromotion, createdAt(sort: Desc)])
+  @@index([locationId, createdAt(sort: Desc)])
+  @@map("feed_posts")
+}
+
+model FeedComment {
+  id        String      @id @default(uuid()) @db.Uuid
+  postId    String      @map("post_id") @db.Uuid
+  post      FeedPost    @relation(fields: [postId], references: [id], onDelete: Cascade)
+  authorId  String      @map("author_id") @db.Uuid
+  author    User        @relation(fields: [authorId], references: [id], onDelete: Restrict)
+  content   String
+  parentId  String?     @map("parent_id") @db.Uuid
+  parent    FeedComment? @relation("CommentReplies", fields: [parentId], references: [id], onDelete: Cascade)
+  replies   FeedComment[] @relation("CommentReplies")
+  likes     FeedCommentLike[]
+  dislikes  FeedCommentDislike[]
+  createdAt DateTime    @default(now()) @map("created_at")
+
+  @@index([postId, createdAt(sort: Desc)])
+  @@map("feed_comments")
+}
+
+model FeedLike {
+  id        String   @id @default(uuid()) @db.Uuid
+  postId    String   @map("post_id") @db.Uuid
+  post      FeedPost @relation(fields: [postId], references: [id], onDelete: Cascade)
+  userId    String   @map("user_id") @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@unique([postId, userId])
+  @@map("feed_likes")
+}
+
+model FeedDislike {
+  id        String   @id @default(uuid()) @db.Uuid
+  postId    String   @map("post_id") @db.Uuid
+  post      FeedPost @relation(fields: [postId], references: [id], onDelete: Cascade)
+  userId    String   @map("user_id") @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@unique([postId, userId])
+  @@map("feed_dislikes")
+}
+
+model FeedPostShare {
+  id        String   @id @default(uuid()) @db.Uuid
+  postId    String   @map("post_id") @db.Uuid
+  post      FeedPost @relation(fields: [postId], references: [id], onDelete: Cascade)
+  userId    String   @map("user_id") @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@unique([postId, userId])
+  @@map("feed_post_shares")
+}
+
+model FeedCommentLike {
+  id        String      @id @default(uuid()) @db.Uuid
+  commentId String      @map("comment_id") @db.Uuid
+  comment   FeedComment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  userId    String      @map("user_id") @db.Uuid
+  user      User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime    @default(now()) @map("created_at")
+
+  @@unique([commentId, userId])
+  @@map("feed_comment_likes")
+}
+
+model FeedCommentDislike {
+  id        String      @id @default(uuid()) @db.Uuid
+  commentId String      @map("comment_id") @db.Uuid
+  comment   FeedComment @relation(fields: [commentId], references: [id], onDelete: Cascade)
+  userId    String      @map("user_id") @db.Uuid
+  user      User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt DateTime    @default(now()) @map("created_at")
+
+  @@unique([commentId, userId])
+  @@map("feed_comment_dislikes")
+}
+
+// =====================================================================
+// CHAT / MESSAGING
+// =====================================================================
+
+model Chat {
+  id            String           @id @default(uuid()) @db.Uuid
+  type          String           @default("general")
+  isActive      Boolean          @default(true) @map("is_active")
+  lastMessageId String?          @unique @map("last_message_id") @db.Uuid
+  lastMessage   Message?         @relation("LastMessage", fields: [lastMessageId], references: [id], onDelete: SetNull)
+  lastMessageAt DateTime         @default(now()) @map("last_message_at")
+  createdAt     DateTime         @default(now()) @map("created_at")
+  updatedAt     DateTime         @updatedAt @map("updated_at")
+
+  participants ChatParticipant[]
+  archivedBy   ChatArchive[]
+  messages     Message[]
+
+  @@index([isActive])
+  @@map("chats")
+}
+
+model ChatParticipant {
+  id       String   @id @default(uuid()) @db.Uuid
+  chatId   String   @map("chat_id") @db.Uuid
+  chat     Chat     @relation(fields: [chatId], references: [id], onDelete: Cascade)
+  userId   String   @map("user_id") @db.Uuid
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  joinedAt DateTime @default(now()) @map("joined_at")
+
+  @@unique([chatId, userId])
+  @@map("chat_participants")
+}
+
+model ChatArchive {
+  id         String   @id @default(uuid()) @db.Uuid
+  chatId     String   @map("chat_id") @db.Uuid
+  chat       Chat     @relation(fields: [chatId], references: [id], onDelete: Cascade)
+  userId     String   @map("user_id") @db.Uuid
+  user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  archivedAt DateTime @default(now()) @map("archived_at")
+
+  @@unique([chatId, userId])
+  @@map("chat_archives")
+}
+
+model Message {
+  id                String      @id @default(uuid()) @db.Uuid
+  chatId            String      @map("chat_id") @db.Uuid
+  chat              Chat        @relation(fields: [chatId], references: [id], onDelete: Cascade)
+  senderId          String      @map("sender_id") @db.Uuid
+  sender            User        @relation(fields: [senderId], references: [id], onDelete: Restrict)
+  senderRole        SenderRole  @map("sender_role")
+  senderName        String      @map("sender_name")
+  content           String
+  type              MessageType @default(Text)
+  isRead            Boolean     @default(false) @map("is_read")
+  replyToMessageId  String?     @map("reply_to_message_id") @db.Uuid
+  replyToMessage    Message?    @relation("MessageReply", fields: [replyToMessageId], references: [id], onDelete: SetNull)
+  replies           Message[]   @relation("MessageReply")
+  replyContent      String?     @map("reply_content")
+  replySenderName   String?     @map("reply_sender_name")
+  createdAt         DateTime    @default(now()) @map("created_at")
+  updatedAt         DateTime    @updatedAt @map("updated_at")
+
+  reads MessageRead[]
+  lastMessageFor Chat? @relation("LastMessage")
+
+  @@index([chatId, createdAt(sort: Desc)])
+  @@map("messages")
+}
+
+model MessageRead {
+  id        String   @id @default(uuid()) @db.Uuid
+  messageId String   @map("message_id") @db.Uuid
+  message   Message  @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  userId    String   @map("user_id") @db.Uuid
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  readAt    DateTime @default(now()) @map("read_at")
+
+  @@unique([messageId, userId])
+  @@map("message_reads")
+}
+
+// =====================================================================
+// DEMAND / SEARCH
+// =====================================================================
+
+model DemandRecord {
+  id          String         @id @default(uuid()) @db.Uuid
+  customerId  String         @map("customer_id") @db.Uuid
+  customer    User           @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  query       String
+  parsedIntent Json          @default("{}") @map("parsed_intent")
+  locationId  String?        @map("location_id") @db.Uuid
+  location    Location?      @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  latitude    Float?
+  longitude   Float?
+  status      String         @default("active")
+  viewCount   Int            @default(0) @map("view_count")
+  expiresAt   DateTime       @default(dbgenerated("now() + interval '30 days'")) @map("expires_at")
+  createdAt   DateTime       @default(now()) @map("created_at")
+  updatedAt   DateTime       @updatedAt @map("updated_at")
+
+  responses DemandResponse[]
+
+  @@index([customerId, status, createdAt(sort: Desc)])
+  @@index([status, createdAt(sort: Desc)])
+  @@map("demand_records")
+}
+
+model DemandResponse {
+  id             String             @id @default(uuid()) @db.Uuid
+  demandRecordId String             @map("demand_record_id") @db.Uuid
+  demandRecord   DemandRecord       @relation(fields: [demandRecordId], references: [id], onDelete: Cascade)
+  shopId         String?            @map("shop_id") @db.Uuid
+  shop           Shop?              @relation(fields: [shopId], references: [id], onDelete: SetNull)
+  responseType   DemandResponseType @map("response_type")
+  message        String?
+  productId      String?            @map("product_id") @db.Uuid
+  product        Product?           @relation(fields: [productId], references: [id], onDelete: SetNull)
+  timestamp      DateTime           @default(now())
+
+  @@unique([demandRecordId, shopId])
+  @@map("demand_responses")
+}
+
+model SearchHistory {
+  id            String   @id @default(uuid()) @db.Uuid
+  userId        String   @map("user_id") @db.Uuid
+  user          User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  query         String
+  parsedIntent  Json?    @map("parsed_intent")
+  resultCount   Int      @default(0) @map("result_count")
+  clickedProducts String[] @default([]) @map("clicked_products")
+  clickedShops   String[] @default([]) @map("clicked_shops")
+  locationId    String?  @map("location_id") @db.Uuid
+  location      Location? @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  timestamp     DateTime @default(now())
+
+  @@index([userId, timestamp(sort: Desc)])
+  @@map("search_history")
+}
+
+model ProductView {
+  id        String            @id @default(uuid()) @db.Uuid
+  productId String            @map("product_id") @db.Uuid
+  product   Product           @relation(fields: [productId], references: [id], onDelete: Cascade)
+  userId    String?           @map("user_id") @db.Uuid
+  user      User?             @relation(fields: [userId], references: [id], onDelete: SetNull)
+  source    ProductViewSource @default(Direct)
+  viewedAt  DateTime          @default(now()) @map("viewed_at")
+
+  @@index([productId, viewedAt(sort: Desc)])
+  @@index([userId, viewedAt(sort: Desc)])
+  @@map("product_views")
+}
+
+model ShopView {
+  id           String   @id @default(uuid()) @db.Uuid
+  shopId       String   @map("shop_id") @db.Uuid
+  shop         Shop     @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  visitorId    String   @map("visitor_id") @db.Uuid
+  visitor      User     @relation("ShopViewVisitor", fields: [visitorId], references: [id], onDelete: Cascade)
+  lastViewedAt DateTime @default(now()) @map("last_viewed_at")
+
+  @@unique([shopId, visitorId])
+  @@map("shop_views")
+}
+
+// =====================================================================
+// SUBSCRIPTION / NEWSLETTER
+// =====================================================================
+
+model NewsletterSubscriber {
+  id           String   @id @default(uuid()) @db.Uuid
+  email        String   @unique
+  subscribedAt DateTime @default(now()) @map("subscribed_at")
+
+  @@map("newsletter_subscribers")
+}
+
+// =====================================================================
+// FEED EVENT TRACKING
+// =====================================================================
+
+model FeedEvent {
+  id         String        @id @default(uuid()) @db.Uuid
+  userId     String?       @map("user_id") @db.Uuid
+  user       User?         @relation(fields: [userId], references: [id], onDelete: SetNull)
+  postId     String?       @map("post_id") @db.Uuid
+  post       FeedPost?     @relation(fields: [postId], references: [id], onDelete: Cascade)
+  eventType  FeedEventType @map("event_type")
+  metadata   Json          @default("{}")
+  occurredAt DateTime      @default(now()) @map("occurred_at")
+
+  @@index([postId, eventType])
+  @@index([userId, occurredAt(sort: Desc)])
+  @@map("feed_events")
+}
+
+// =====================================================================
+// LOCATIONS
+// =====================================================================
+
+model Location {
+  id          String   @id @default(uuid()) @db.Uuid
+  name        String
+  slug        String   @unique
+  description String
+  locationType LocationType @default(Area) @map("location_type")
+  parentLocationId String? @map("parent_location_id") @db.Uuid
+  parent      Location? @relation("LocationHierarchy", fields: [parentLocationId], references: [id], onDelete: SetNull)
+  children    Location[] @relation("LocationHierarchy")
+  province    String?
+  cluster     String?
+  hierarchy   Json     @default("{}")
+  status      LocationStatus @default(Active)
+  launchedAt  DateTime? @map("launched_at")
+  boundaries  Json     @default("{}")
+  image       String   @default("")
+  shopCount   Int      @default(0) @map("shop_count")
+  userCount   Int      @default(0) @map("user_count")
+  rating      Decimal  @default(0) @db.Decimal(3, 2)
+  specialties String[] @default([])
+  hours       String   @default("")
+  contact     String   @default("")
+  latitude    Float?
+  longitude   Float?
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  activities LocationActivity[]
+  shops         Shop[]
+  feedPosts     FeedPost[]
+  demandRecords DemandRecord[]
+  searchHistory SearchHistory[]
+  orders        Order[]
+
+  @@map("locations")
+  @@index([parentLocationId])
+}
+
+// =====================================================================
+// NOTIFICATIONS
+// =====================================================================
+
+model Notification {
+  id        String           @id @default(uuid()) @db.Uuid
+  userId    String           @map("user_id") @db.Uuid
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      NotificationType
+  title     String
+  message   String
+  isRead    Boolean          @default(false) @map("is_read")
+  actionUrl String?          @map("action_url")
+  relatedId String?          @map("related_id")
+  createdAt DateTime         @default(now()) @map("created_at")
+  updatedAt DateTime         @updatedAt @map("updated_at")
+
+  @@index([userId, createdAt(sort: Desc)])
+  @@index([userId, isRead])
+  @@map("notifications")
+}
+
+model AuthToken {
+  id        String          @id @default(uuid()) @db.Uuid
+  userId    String          @map("user_id") @db.Uuid
+  user      User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  purpose   AuthTokenPurpose
+  tokenHash String          @unique @map("token_hash")
+  expiresAt DateTime        @map("expires_at")
+  consumedAt DateTime?      @map("consumed_at")
+  createdAt DateTime        @default(now()) @map("created_at")
+
+  @@index([userId, purpose, expiresAt])
+  @@map("auth_tokens")
+}
+
+model OutboxEvent {
+  id             String       @id @default(uuid()) @db.Uuid
+  eventType      String       @map("event_type")
+  aggregateId    String       @map("aggregate_id")
+  idempotencyKey String       @unique @map("idempotency_key")
+  payload        Json
+  status         OutboxStatus @default(Pending)
+  attempts       Int          @default(0)
+  availableAt    DateTime     @default(now()) @map("available_at")
+  lockedAt       DateTime?    @map("locked_at")
+  processedAt    DateTime?    @map("processed_at")
+  lastError      String?      @map("last_error")
+  createdAt      DateTime     @default(now()) @map("created_at")
+  updatedAt      DateTime     @updatedAt @map("updated_at")
+
+  @@index([status, availableAt])
+  @@index([aggregateId, createdAt(sort: Desc)])
+  @@map("outbox_events")
+}
+
+model AdminLog {
+  id          String           @id @default(uuid()) @db.Uuid
+  adminId     String           @map("admin_id") @db.Uuid
+  admin       User             @relation(fields: [adminId], references: [id], onDelete: Restrict)
+  adminName   String           @map("admin_name")
+  adminEmail  String           @map("admin_email")
+  adminRole   String           @default("super_admin") @map("admin_role")
+  action      String
+  targetType  AdminLogTargetType @map("target_type")
+  targetId    String?          @map("target_id")
+  targetLabel String?          @map("target_label")
+  details     Json?
+  createdAt   DateTime         @default(now()) @map("created_at")
+
+  @@index([createdAt(sort: Desc)])
+  @@index([targetType, createdAt(sort: Desc)])
+  @@index([adminId, createdAt(sort: Desc)])
+  @@map("admin_logs")
+}
+
+model PlatformConfig {
+  id                       String   @id @default(uuid()) @db.Uuid
+  key                      String   @unique @default("default")
+  commissionRate           Decimal  @default(0.05) @map("commission_rate") @db.Decimal(5, 4)
+  serviceFeeFlat           Decimal  @default(0) @map("service_fee_flat") @db.Decimal(12, 2)
+  defaultLaunchLocationSlug String  @default("cbd") @map("default_launch_location_slug")
+  updatedById              String?  @map("updated_by_id") @db.Uuid
+  updatedBy                User?    @relation(fields: [updatedById], references: [id], onDelete: SetNull)
+  createdAt                DateTime @default(now()) @map("created_at")
+  updatedAt                DateTime @updatedAt @map("updated_at")
+
+  @@map("platform_config")
+}
+
+model ShopVerificationHistory {
+  id        String                  @id @default(uuid()) @db.Uuid
+  shopId    String                  @map("shop_id") @db.Uuid
+  shop      Shop                    @relation(fields: [shopId], references: [id], onDelete: Cascade)
+  action    ShopVerificationAction
+  note      String?
+  adminId   String?                 @map("admin_id") @db.Uuid
+  admin     User?                   @relation(fields: [adminId], references: [id], onDelete: SetNull)
+  adminName String?                 @map("admin_name")
+  createdAt DateTime                @default(now()) @map("created_at")
+
+  @@index([shopId, createdAt(sort: Desc)])
+  @@index([adminId, createdAt(sort: Desc)])
+  @@map("shop_verification_history")
+}
+
+model LocationActivity {
+  id           String               @id @default(uuid()) @db.Uuid
+  locationSlug String               @map("location_slug")
+  locationId   String?              @map("location_id") @db.Uuid
+  location     Location?            @relation(fields: [locationId], references: [id], onDelete: SetNull)
+  userId       String?              @map("user_id") @db.Uuid
+  user         User?                @relation(fields: [userId], references: [id], onDelete: SetNull)
+  visitorKey   String               @map("visitor_key")
+  presenceType LocationPresenceType @default(BrowsingContext) @map("presence_type")
+  activityType LocationActivityType @map("activity_type")
+  targetId     String?              @map("target_id")
+  category     String?
+  searchQuery  String?              @map("search_query")
+  amount       Decimal?             @db.Decimal(12, 2)
+  timestamp    DateTime             @default(now())
+
+  @@index([locationSlug, timestamp(sort: Desc)])
+  @@index([locationSlug, presenceType, timestamp(sort: Desc)])
+  @@index([locationSlug, activityType, timestamp(sort: Desc)])
+  @@index([locationSlug, visitorKey])
+  @@map("location_activities")
+}

@@ -10,7 +10,6 @@ import {
   LogIn,
   MapPin,
   RefreshCw,
-  ShieldCheck,
   ShoppingBag,
   Store,
   Truck,
@@ -22,6 +21,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import Container from "@/components/landing/Container";
 import { formatKwacha } from "@/lib/product";
+import { DELIVERY_INTEGRATION_ENABLED } from "@/lib/delivery/config";
 import { useAuthStore } from "@/store/authStore";
 import { cartSubtotal, useCartStore, type CartItem } from "@/store/cartStore";
 
@@ -54,15 +54,16 @@ type QuoteState =
   | { status: "error"; error: string };
 
 type DeliveryMethod = "yango" | "pickup";
-type PaymentMethod = "airtel_money" | "cash";
+type PaymentMethod = "cash";
 
 const DELIVERY_OPTIONS: Array<{
   id: DeliveryMethod;
   label: string;
   detail: string;
   image?: string;
+  disabled?: boolean;
 }> = [
-  { id: "yango", label: "Yango", detail: "Courier collects from the shop and delivers to you", image: "/yango-logo.png" },
+  { id: "yango", label: "Yango", detail: "Temporarily unavailable while secure payment and delivery integrations are being completed", image: "/yango-logo.png", disabled: !DELIVERY_INTEGRATION_ENABLED },
   { id: "pickup", label: "Pickup from shop", detail: "Collect and pay cash at the shop", image: undefined },
 ];
 
@@ -74,7 +75,7 @@ export default function CheckoutPage() {
   const [phoneInput, setPhone] = useState<string | null>(null);
   const [addressInput, setAddressInput] = useState("");
   const [note, setNote] = useState("");
-  const [deliveryMethod, setDeliveryMethod] = useState<DeliveryMethod>("yango");
+  const [deliveryMethod, setDeliveryMethod] = useState<DeliveryMethod>("pickup");
   const [placing, setPlacing] = useState(false);
   const [placed, setPlaced] = useState<PlacedOrder[]>([]);
   const [errors, setErrors] = useState<Array<{ shop: string; message: string }>>([]);
@@ -89,8 +90,7 @@ export default function CheckoutPage() {
   const phone = phoneInput ?? user?.phone ?? "";
   const address = addressInput || user?.defaultAddress || "";
   const isPickup = deliveryMethod === "pickup";
-  // Pickup is always cash on collection; delivery is paid into escrow.
-  const paymentMethod: PaymentMethod = isPickup ? "cash" : "airtel_money";
+  const paymentMethod: PaymentMethod = "cash";
 
   // An order belongs to one shop, so the cart splits into one order per shop.
   const shops = useMemo(() => {
@@ -125,6 +125,7 @@ export default function CheckoutPage() {
             shopIds: shops.map((shop) => shop.shopId),
             provider: "yango",
             deliveryAddress: address,
+            customerCoordinates: user?.latitude != null && user?.longitude != null ? { lat: user.latitude, lng: user.longitude } : undefined,
           }),
         });
         const data = await response.json();
@@ -370,13 +371,14 @@ export default function CheckoutPage() {
                   return (
                     <label
                       key={option.id}
-                      className={`flex cursor-pointer items-center gap-3 rounded-lg border p-3 transition-colors ${active ? "border-brand bg-brand/5" : "border-border hover:bg-muted/50"}`}
+                      className={`flex items-center gap-3 rounded-lg border p-3 transition-colors ${option.disabled ? "cursor-not-allowed opacity-50" : "cursor-pointer"} ${active ? "border-brand bg-brand/5" : "border-border hover:bg-muted/50"}`}
                     >
                       <input
                         type="radio"
                         name="deliveryMethod"
                         value={option.id}
                         checked={active}
+                        disabled={option.disabled}
                         onChange={() => setDeliveryMethod(option.id)}
                         className="accent-primary"
                       />
@@ -426,36 +428,18 @@ export default function CheckoutPage() {
                     </label>
                   );
                 })}
-                {!isPickup && (
-                  <p className="flex items-start gap-2 rounded-lg border border-border bg-muted/40 p-2.5 text-[11px] text-muted-foreground">
-                    <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-brand" />
-                    This is the courier price you are confirming. It is held with your payment and released after you
-                    confirm the parcel arrived.
-                  </p>
-                )}
               </fieldset>
 
               <fieldset className="space-y-2">
                 <legend className="text-sm font-semibold">Payment method</legend>
-                {isPickup ? (
-                  <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-brand bg-brand/5 p-3">
-                    <input type="radio" name="paymentMethod" value="cash" checked readOnly className="accent-primary" />
-                    <span className="flex h-8 w-[72px] shrink-0 items-center justify-center text-brand"><Wallet className="h-5 w-5" /></span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block text-sm font-semibold">Cash at pickup</span>
-                      <span className="block text-xs text-muted-foreground">Pay the shop when you collect</span>
-                    </span>
-                  </label>
-                ) : (
-                  <label className="flex cursor-pointer items-center gap-3 rounded-lg border border-brand bg-brand/5 p-3">
-                    <input type="radio" name="paymentMethod" value="airtel_money" checked readOnly className="accent-primary" />
-                    <Image src="/Airtel_Africa-Logo.wine.png" alt="Airtel Money" width={90} height={36} className="h-8 w-[72px] shrink-0 object-contain" />
-                    <span className="min-w-0 flex-1">
-                      <span className="block text-sm font-semibold">Airtel Money</span>
-                      <span className="block text-xs text-muted-foreground">Payment held until you confirm delivery</span>
-                    </span>
-                  </label>
-                )}
+                <label className="flex items-center gap-3 rounded-lg border border-brand bg-brand/5 p-3">
+                  <input type="radio" name="paymentMethod" value="cash" checked readOnly className="accent-primary" />
+                  <span className="flex h-8 w-[72px] shrink-0 items-center justify-center text-brand"><Wallet className="h-5 w-5" /></span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-sm font-semibold">Cash at pickup</span>
+                    <span className="block text-xs text-muted-foreground">Pay the shop when you collect</span>
+                  </span>
+                </label>
               </fieldset>
 
               <div className="space-y-1.5">
@@ -479,10 +463,6 @@ export default function CheckoutPage() {
                   <span>{isPickup ? "Free" : deliveryTotal ? formatKwacha(deliveryTotal) : "—"}</span>
                 </div>
                 <div className="flex justify-between border-t border-border pt-2 font-bold"><span>Total</span><span className="text-brand">{formatKwacha(grandTotal)}</span></div>
-                {!isPickup && (
-                  <p className="text-[11px] text-muted-foreground">Payment processed now. The shop is paid when you confirm receipt; Yango delivery fee at the same time.
-                  </p>
-                )}
               </div>
               <Button type="submit" disabled={placing || !quoteReady} className="h-11 w-full rounded-full text-sm font-semibold">
                 {placing && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}

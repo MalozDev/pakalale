@@ -1,134 +1,83 @@
-import mongoose from "mongoose";
 import { NextRequest, NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
-import DemandRecord from "@/models/DemandRecord";
+import { DemandResponseType, Prisma } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
+import { getSessionUser } from "@/lib/session";
+import { createBulkNotifications } from "@/lib/notifications";
 
-function toStr(val: unknown): string {
-  if (!val) return "";
-  if (typeof val === "string") return val;
-  if (val instanceof mongoose.Types.ObjectId) return val.toString();
-  if (typeof val === "object" && val !== null && "_id" in val) {
-    return String((val as { _id: unknown })._id);
-  }
-  return String(val);
-}
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const RESPONSE_TYPES: Record<string, DemandResponseType> = {
+  has_product: DemandResponseType.HasProduct,
+  can_restock: DemandResponseType.CanRestock,
+  similar_product: DemandResponseType.SimilarProduct,
+};
+function jsonValue(value: unknown): Prisma.InputJsonValue { return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue; }
 
-// Simple keyword extraction for demand parsing
 function parseIntent(query: string) {
-  const lower = query.toLowerCase();
-  const tokens = lower.split(/\s+/).filter((t) => t.length > 1);
-
-  const knownBrands = [
-    "samsung", "apple", "iphone", "tecno", "hp", "nike", "adidas", "puma",
-    "sony", "jbl", "xiaomi", "huawei", "infinix", "playstation", "xbox", "nintendo",
-  ];
-  const knownColors = [
-    "black", "white", "red", "blue", "green", "yellow", "pink", "purple",
-    "orange", "grey", "gray", "brown", "gold", "silver", "navy", "beige",
-  ];
-  const categoryMap: Record<string, string> = {
-    phone: "Mobile Phones", smartphone: "Mobile Phones",
-    laptop: "Laptops", shoe: "Shoes", shoes: "Shoes",
-    dress: "Women's Wear", shirt: "Men's Wear", jacket: "Outerwear",
-    sofa: "Living Room", bed: "Bedroom", tv: "Electronics",
-    headphone: "Accessories", headphones: "Accessories",
-    console: "Consoles", game: "Games",
-    mouse: "PC Gaming", keyboard: "PC Gaming",
-    bag: "Accessories", watch: "Accessories",
-  };
-
-  const brand = tokens.find((t) => knownBrands.some((b) => b.includes(t) || t.includes(b))) || undefined;
-  const color = tokens.find((t) => knownColors.includes(t)) || undefined;
+  const tokens = query.toLowerCase().split(/\s+/).filter((token) => token.length > 1);
+  const brands = ["samsung", "apple", "iphone", "tecno", "hp", "nike", "adidas", "puma", "sony", "jbl", "xiaomi", "huawei", "infinix", "playstation", "xbox", "nintendo"];
+  const colors = ["black", "white", "red", "blue", "green", "yellow", "pink", "purple", "orange", "grey", "gray", "brown", "gold", "silver", "navy", "beige"];
+  const categories: Record<string, string> = { phone: "Mobile Phones", smartphone: "Mobile Phones", laptop: "Laptops", shoe: "Shoes", shoes: "Shoes", dress: "Women's Wear", shirt: "Men's Wear", jacket: "Outerwear", sofa: "Living Room", bed: "Bedroom", tv: "Electronics", headphone: "Accessories", headphones: "Accessories", console: "Consoles", game: "Games", mouse: "PC Gaming", keyboard: "PC Gaming", bag: "Accessories", watch: "Accessories" };
   let productType: string | undefined;
-  for (const [key, val] of Object.entries(categoryMap)) {
-    if (tokens.some((t) => t.includes(key) || key.includes(t))) {
-      productType = val;
-      break;
-    }
-  }
-
-  // Extract price
-  let priceMax: number | undefined;
-  const priceMatch = lower.match(/(?:under|below|less than|max|up to)\s*(?:k|kwacha)?\s*(\d[\d,]*)/i);
-  if (priceMatch) {
-    priceMax = parseInt(priceMatch[1].replace(/,/g, ""));
-  }
-  const priceMatch2 = lower.match(/k\s*(\d[\d,]*)/i);
-  if (!priceMax && priceMatch2) {
-    priceMax = parseInt(priceMatch2[1].replace(/,/g, ""));
-  }
-
-  // Extract size if present
-  const sizeMatch = lower.match(/(?:size|sz)\s*(\d+)/i);
-  const attributes: Record<string, string> = {};
-  if (sizeMatch) attributes.size = sizeMatch[1];
-
-  return { productType, brand, color, priceMax, attributes: Object.keys(attributes).length > 0 ? attributes : undefined };
+  for (const [key, value] of Object.entries(categories)) if (tokens.some((token) => token.includes(key) || key.includes(token))) { productType = value; break; }
+  const price = query.toLowerCase().match(/(?:under|below|less than|max|up to)\s*(?:k|kwacha)?\s*(\d[\d,]*)/i) || query.toLowerCase().match(/k\s*(\d[\d,]*)/i);
+  const size = query.toLowerCase().match(/(?:size|sz)\s*(\d+)/i);
+  return { productType, brand: tokens.find((token) => brands.some((brand) => brand.includes(token) || token.includes(brand))), color: tokens.find((token) => colors.includes(token)), priceMax: price ? Number.parseInt(price[1].replace(/,/g, ""), 10) : undefined, attributes: size ? { size: size[1] } : undefined };
 }
 
 export async function GET(request: NextRequest) {
   try {
-    await connectToDatabase();
     const { searchParams } = new URL(request.url);
-    const locationId = searchParams.get("locationId");
+    const locationParam = searchParams.get("locationId");
     const category = searchParams.get("category");
     const status = searchParams.get("status") || "active";
-    const page = parseInt(searchParams.get("page") || "1");
-    const limit = parseInt(searchParams.get("limit") || "20");
-    const skip = (page - 1) * limit;
-
-    const query: Record<string, unknown> = {};
-    if (status && status !== "all") query.status = status;
-    if (locationId) query.locationId = locationId;
-    if (category) query["parsedIntent.productType"] = { $regex: category, $options: "i" };
-
+    const requestedPage = Number.parseInt(searchParams.get("page") || "1", 10);
+    const requestedLimit = Number.parseInt(searchParams.get("limit") || "20", 10);
+    const page = Number.isFinite(requestedPage) ? Math.max(1, requestedPage) : 1;
+    const limit = Number.isFinite(requestedLimit) ? Math.min(100, Math.max(1, requestedLimit)) : 20;
+    const location = locationParam ? await prisma.location.findFirst({ where: { OR: [{ slug: locationParam }, ...(UUID_PATTERN.test(locationParam) ? [{ id: locationParam }] : [])] }, select: { id: true } }) : null;
+    const recordsWhere: Prisma.DemandRecordWhereInput = {
+      ...(status !== "all" ? { status } : {}),
+      ...(locationParam ? { locationId: location?.id || "00000000-0000-0000-0000-000000000000" } : {}),
+      ...(category ? { parsedIntent: { path: ["productType"], string_contains: category } } : {}),
+    };
     const [records, total] = await Promise.all([
-      DemandRecord.find(query)
-        .sort({ createdAt: -1 })
-        .skip(skip)
-        .limit(limit)
-        .populate("customerId", "firstName lastName avatar location")
-        .populate("responses.shopId", "name locationId specialties rating")
-        .populate("responses.productId", "name price images")
-        .lean(),
-      DemandRecord.countDocuments(query),
+      prisma.demandRecord.findMany({
+        where: recordsWhere,
+        orderBy: { createdAt: "desc" },
+        skip: (page - 1) * limit,
+        take: limit,
+        include: {
+          customer: { select: { id: true, firstName: true, lastName: true, avatarUrl: true, location: true } },
+          location: { select: { slug: true } },
+          responses: { include: {
+            shop: { select: { id: true, name: true, locationId: true, rating: true, location: { select: { slug: true } } } },
+            product: { select: { id: true, name: true, price: true } },
+          } },
+        },
+      }),
+      prisma.demandRecord.count({ where: recordsWhere }),
     ]);
-
     return NextResponse.json({
-      demands: records.map((r) => ({
-        id: r._id.toString(),
-        customerId: toStr(r.customerId),
-        customer: (() => {
-          const c = r.customerId as unknown as Record<string, unknown> | null;
-          if (c && "firstName" in c) {
-            return { id: String(c._id), name: `${c.firstName} ${c.lastName}`, avatar: c.avatar, location: c.location };
-          }
-          return null;
-        })(),
-        query: r.query,
-        parsedIntent: r.parsedIntent,
-        locationId: r.locationId,
-        status: r.status,
-        responses: r.responses.map((resp) => ({
-          shopId: toStr(resp.shopId),
-          shop: (() => {
-            const s = resp.shopId as unknown as Record<string, unknown> | null;
-            if (s && "name" in s) return { id: String(s._id), name: s.name, locationId: s.locationId, rating: s.rating };
-            return null;
-          })(),
-          responseType: resp.responseType,
-          message: resp.message,
-          productId: resp.productId ? toStr(resp.productId) : null,
-          product: (() => {
-            const p = resp.productId as unknown as Record<string, unknown> | null;
-            if (p && "name" in p) return { id: String(p._id), name: p.name, price: p.price };
-            return null;
-          })(),
-          timestamp: resp.timestamp,
+      demands: records.map((record) => ({
+        id: record.id,
+        customerId: record.customerId,
+        customer: { id: record.customer.id, name: `${record.customer.firstName} ${record.customer.lastName}`.trim(), avatar: record.customer.avatarUrl, location: record.customer.location },
+        query: record.query,
+        parsedIntent: record.parsedIntent,
+        locationId: record.location?.slug || record.locationId,
+        status: record.status,
+        responses: record.responses.map((response) => ({
+          shopId: response.shopId,
+          shop: response.shop ? { id: response.shop.id, name: response.shop.name, locationId: response.shop.location?.slug || response.shop.locationId, rating: response.shop.rating === null ? 0 : Number(response.shop.rating) } : null,
+          responseType: response.responseType.toLowerCase(),
+          message: response.message,
+          productId: response.productId,
+          product: response.product ? { id: response.product.id, name: response.product.name, price: Number(response.product.price) } : null,
+          timestamp: response.timestamp,
         })),
-        viewCount: r.viewCount,
-        createdAt: r.createdAt,
-        expiresAt: r.expiresAt,
+        viewCount: record.viewCount,
+        createdAt: record.createdAt,
+        expiresAt: record.expiresAt,
       })),
       total,
       page,
@@ -142,54 +91,29 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const session = await import("@/lib/session").then((m) => m.getSessionUser(request));
+    const session = await getSessionUser(request);
     if (!session) return NextResponse.json({ error: "Please sign in" }, { status: 401 });
-    await connectToDatabase();
     const body = await request.json();
-    const { customerId, query: searchQuery, locationId, coordinates } = body;
-
-    if (!customerId || !searchQuery) {
-      return NextResponse.json({ error: "customerId and query are required" }, { status: 400 });
-    }
-    if (customerId !== session.id) {
-      return NextResponse.json({ error: "You can only create demands for your own account" }, { status: 403 });
-    }
-
-    const parsedIntent = parseIntent(searchQuery);
-
-    const record = await DemandRecord.create({
-      customerId: new mongoose.Types.ObjectId(customerId),
-      query: searchQuery,
-      parsedIntent,
-      locationId,
-      coordinates,
-    });
-
-    // Notify shop owners about this demand
-    const { createBulkNotifications } = await import("@/lib/notifications");
-    const ShopModel = (await import("@/models/Shop")).default;
-    // Try location-specific first, fall back to all shops
-    const shopQuery: Record<string, unknown> = locationId ? { locationId } : {};
-    const shops = await ShopModel.find(shopQuery).select("ownerId").lean();
-    const ownerIds = [...new Set(shops.map((s) => toStr(s.ownerId)).filter((oid) => oid !== customerId))];      if (ownerIds.length > 0) {
-        await createBulkNotifications(ownerIds, {
-          type: "shop",
-          title: "New customer request",
-          message: `A customer is looking for: ${searchQuery}`,
-          actionUrl: "/shop/feed",
-        });
-      }
-
-    return NextResponse.json({
-      demand: {
-        id: record._id.toString(),
-        query: record.query,
-        parsedIntent: record.parsedIntent,
-        locationId: record.locationId,
-        status: record.status,
-        createdAt: record.createdAt,
+    const query = typeof body.query === "string" ? body.query.trim() : "";
+    if (body.customerId && body.customerId !== session.id) return NextResponse.json({ error: "You can only create demands for your own account" }, { status: 403 });
+    if (!query) return NextResponse.json({ error: "query is required" }, { status: 400 });
+    const locationParam = typeof body.locationId === "string" ? body.locationId : undefined;
+    const location = locationParam ? await prisma.location.findFirst({ where: { OR: [{ slug: locationParam }, ...(UUID_PATTERN.test(locationParam) ? [{ id: locationParam }] : [])] }, select: { id: true } }) : null;
+    const coordinates = body.coordinates && typeof body.coordinates === "object" ? body.coordinates as { lat?: unknown; lng?: unknown } : {};
+    const record = await prisma.demandRecord.create({
+      data: {
+        customerId: session.id,
+        query,
+        parsedIntent: jsonValue(parseIntent(query)),
+        locationId: location?.id,
+        latitude: typeof coordinates.lat === "number" ? coordinates.lat : undefined,
+        longitude: typeof coordinates.lng === "number" ? coordinates.lng : undefined,
       },
-    }, { status: 201 });
+    });
+    const shops = await prisma.shop.findMany({ where: location ? { locationId: location.id } : {}, select: { ownerId: true } });
+    const ownerIds = [...new Set(shops.map((shop) => shop.ownerId).filter((ownerId) => ownerId !== session.id))];
+    if (ownerIds.length) await createBulkNotifications(ownerIds, { type: "shop", title: "New customer request", message: `A customer is looking for: ${query}`, actionUrl: "/shop/feed" });
+    return NextResponse.json({ demand: { id: record.id, query: record.query, parsedIntent: record.parsedIntent, locationId: locationParam, status: record.status, createdAt: record.createdAt } }, { status: 201 });
   } catch (error) {
     console.error("Demand POST error:", error);
     return NextResponse.json({ error: "Failed to create demand record" }, { status: 500 });
@@ -198,40 +122,40 @@ export async function POST(request: NextRequest) {
 
 export async function PUT(request: NextRequest) {
   try {
-    await connectToDatabase();
+    const session = await getSessionUser(request);
+    if (!session) return NextResponse.json({ error: "Please sign in" }, { status: 401 });
     const body = await request.json();
-    const { id, action, shopId, responseType, message, productId } = body;
-
-    if (!id) {
-      return NextResponse.json({ error: "Demand record ID is required" }, { status: 400 });
-    }
-
-    if (action === "respond" && shopId) {
-      const record = await DemandRecord.findById(id);
-      if (!record) return NextResponse.json({ error: "Demand record not found" }, { status: 404 });
-
-      record.responses.push({
-        shopId: new mongoose.Types.ObjectId(shopId),
-        responseType: responseType || "has_product",
-        message,
-        productId: productId ? new mongoose.Types.ObjectId(productId) : undefined,
-        timestamp: new Date(),
+    const id = typeof body.id === "string" ? body.id : "";
+    if (!UUID_PATTERN.test(id)) return NextResponse.json({ error: "Demand record ID is required" }, { status: 400 });
+    const record = await prisma.demandRecord.findUnique({ where: { id } });
+    if (!record) return NextResponse.json({ error: "Demand record not found" }, { status: 404 });
+    if (body.action === "respond") {
+      if (session.role !== "shop_owner" && session.role !== "admin") return NextResponse.json({ error: "Only shop owners can respond" }, { status: 403 });
+      const shop = typeof body.shopId === "string" && UUID_PATTERN.test(body.shopId) ? await prisma.shop.findUnique({ where: { id: body.shopId } }) : await prisma.shop.findFirst({ where: { ownerId: session.id } });
+      if (!shop || (session.role !== "admin" && shop.ownerId !== session.id)) return NextResponse.json({ error: "Shop not found" }, { status: 404 });
+      const responseType = typeof body.responseType === "string" ? RESPONSE_TYPES[body.responseType] : DemandResponseType.HasProduct;
+      if (!responseType) return NextResponse.json({ error: "Invalid response type" }, { status: 400 });
+      const productId = typeof body.productId === "string" && UUID_PATTERN.test(body.productId) ? body.productId : undefined;
+      if (productId) {
+        const product = await prisma.product.findFirst({ where: { id: productId, shopId: shop.id }, select: { id: true } });
+        if (!product) return NextResponse.json({ error: "Product not found in your shop" }, { status: 400 });
+      }
+      const response = await prisma.demandResponse.upsert({
+        where: { demandRecordId_shopId: { demandRecordId: id, shopId: shop.id } },
+        create: { demandRecordId: id, shopId: shop.id, responseType, message: typeof body.message === "string" ? body.message.slice(0, 1000) : undefined, productId },
+        update: { responseType, message: typeof body.message === "string" ? body.message.slice(0, 1000) : undefined, productId },
       });
-      await record.save();
-
-      return NextResponse.json({ success: true, responsesCount: record.responses.length });
+      return NextResponse.json({ success: true, responseId: response.id });
     }
-
-    if (action === "view") {
-      await DemandRecord.findByIdAndUpdate(id, { $inc: { viewCount: 1 } });
+    if (body.action === "view") {
+      await prisma.demandRecord.update({ where: { id }, data: { viewCount: { increment: 1 } } });
       return NextResponse.json({ success: true });
     }
-
-    if (action === "fulfill") {
-      await DemandRecord.findByIdAndUpdate(id, { status: "fulfilled" });
+    if (body.action === "fulfill") {
+      if (session.id !== record.customerId && session.role !== "admin") return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+      await prisma.demandRecord.update({ where: { id }, data: { status: "fulfilled" } });
       return NextResponse.json({ success: true });
     }
-
     return NextResponse.json({ error: "Invalid action" }, { status: 400 });
   } catch (error) {
     console.error("Demand PUT error:", error);

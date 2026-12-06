@@ -93,7 +93,7 @@ if [ ! -f .env ]; then
   echo "Please create /var/www/pakalale/.env with your environment variables:"
   echo ""
   echo "Required variables:"
-  echo "  MONGODB_URI=your_mongodb_connection_string"
+  echo "  DATABASE_URL=your_postgresql_connection_string"
   echo "  NEXTAUTH_SECRET=your_secret_key"
   echo "  NEXTAUTH_URL=https://your-domain.com"
   echo "  CLOUDINARY_CLOUD_NAME=your_cloud_name"

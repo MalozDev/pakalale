@@ -1,4 +1,4 @@
-import PlatformConfig from "@/models/PlatformConfig";
+import { prisma } from "@/lib/prisma";
 import { normalizeOrderStatus } from "@/lib/orderStatus";
 
 export type NormalizedTxStatus = "successful" | "pending" | "failed" | "refunded";
@@ -12,11 +12,11 @@ export interface PendingTransactionStage {
 
 export function getPendingTransactionStage(order: {
   status?: string;
-  paymentStatus?: string;
+  paymentStatus?: string | null;
   deliveryMethod?: string;
-  delivery?: { error?: string; stage?: string };
+  delivery?: { error?: string; errorMessage?: string | null; stage?: string } | null;
 }): PendingTransactionStage {
-  if (order.paymentStatus === "pending") {
+  if (normalizedValue(order.paymentStatus) === "pending") {
     return {
       stage: "Payment confirmation pending",
       party: "customer",
@@ -32,18 +32,18 @@ export function getPendingTransactionStage(order: {
         reason: "The shop has not confirmed this order yet.",
       };
     case "approved":
-      if (order.deliveryMethod === "pickup") {
+      if (normalizedValue(order.deliveryMethod) === "pickup") {
         return {
           stage: "Ready for customer pickup",
           party: "customer",
           reason: "The customer has not collected the order yet.",
         };
       }
-      if (order.delivery?.error || order.delivery?.stage === "failed") {
+      if (order.delivery?.error || order.delivery?.errorMessage || order.delivery?.stage === "failed") {
         return {
           stage: "Courier booking failed; shop action required",
           party: "shop",
-          reason: order.delivery.error || "Courier booking failed. The shop needs to retry or arrange delivery.",
+          reason: order.delivery.error || order.delivery.errorMessage || "Courier booking failed. The shop needs to retry or arrange delivery.",
         };
       }
       return {
@@ -78,12 +78,22 @@ export function getPendingTransactionStage(order: {
   }
 }
 
+function normalizedValue(value: string | null | undefined) {
+  return value?.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
+}
+
+type NumericValue = number | { toString(): string } | null | undefined;
+
+function numericValue(value: NumericValue) {
+  return value == null ? undefined : Number(value);
+}
+
 export async function getPlatformRates() {
-  const cfg = await PlatformConfig.findOne({ key: "default" }).lean();
+  const cfg = await prisma.platformConfig.findUnique({ where: { key: "default" } });
   return {
-    commissionRate: cfg?.commissionRate ?? 0.05,
-    serviceFeeFlat: cfg?.serviceFeeFlat ?? 0,
-    defaultLaunchLocationSlug: cfg?.defaultLaunchLocationSlug ?? "cbu",
+    commissionRate: cfg ? Number(cfg.commissionRate) : 0.05,
+    serviceFeeFlat: cfg ? Number(cfg.serviceFeeFlat) : 0,
+    defaultLaunchLocationSlug: cfg?.defaultLaunchLocationSlug ?? "cbd",
   };
 }
 
@@ -94,57 +104,58 @@ export async function getPlatformRates() {
  */
 export function classifyOrderTransaction(order: {
   status?: string;
-  paymentStatus?: string;
+  paymentStatus?: string | null;
   paymentMethod?: string;
-  total?: number;
-  subtotal?: number;
-  deliveryFee?: number;
-  commissionAmount?: number;
-  commissionRate?: number;
+  total?: NumericValue;
+  subtotal?: NumericValue;
+  deliveryFee?: NumericValue;
+  commissionAmount?: NumericValue;
+  commissionRate?: NumericValue;
   escrow?: {
     status?: string;
-    amount?: number;
-    goodsAmount?: number;
-    deliveryFee?: number;
-    shopPayout?: number;
-    courierPayout?: number;
-    reference?: string;
-    heldAt?: Date;
-    releasedAt?: Date;
-    refundedAt?: Date;
-  };
+    amount?: NumericValue;
+    goodsAmount?: NumericValue;
+    deliveryFee?: NumericValue;
+    shopPayout?: NumericValue;
+    courierPayout?: NumericValue;
+    reference?: string | null;
+    heldAt?: Date | null;
+    releasedAt?: Date | null;
+    refundedAt?: Date | null;
+  } | null;
 }, defaultCommissionRate: number) {
-  const goodsAmount = order.escrow?.goodsAmount ?? order.subtotal ?? Math.max(0, (order.total || 0) - (order.deliveryFee || 0));
-  const deliveryFee = order.escrow?.deliveryFee ?? order.deliveryFee ?? 0;
-  const totalAmount = order.total || order.escrow?.amount || goodsAmount + deliveryFee;
+  const orderStatus = normalizedValue(order.status);
+  const paymentStatus = normalizedValue(order.paymentStatus);
+  const escrowStatus = normalizedValue(order.escrow?.status);
+  const subtotal = numericValue(order.subtotal);
+  const orderDeliveryFee = numericValue(order.deliveryFee);
+  const goodsAmount = numericValue(order.escrow?.goodsAmount) ?? subtotal ?? Math.max(0, (numericValue(order.total) || 0) - (orderDeliveryFee || 0));
+  const deliveryFee = numericValue(order.escrow?.deliveryFee) ?? orderDeliveryFee ?? 0;
+  const totalAmount = numericValue(order.total) || numericValue(order.escrow?.amount) || goodsAmount + deliveryFee;
 
   let txStatus: NormalizedTxStatus = "pending";
-  if (order.paymentStatus === "refunded" || order.escrow?.status === "refunded") {
+  if (paymentStatus === "refunded" || escrowStatus === "refunded") {
     txStatus = "refunded";
-  } else if (order.paymentStatus === "failed") {
+  } else if (paymentStatus === "failed") {
     txStatus = "failed";
-  } else if (order.status === "cancelled") {
-    txStatus = order.escrow?.status === "refunded" ? "refunded" : "failed";
+  } else if (orderStatus === "cancelled") {
+    txStatus = escrowStatus === "refunded" ? "refunded" : "failed";
   } else if (
-    order.paymentStatus === "paid" ||
-    order.escrow?.status === "released" ||
-    order.status === "completed" ||
-    order.status === "delivered"
+    paymentStatus === "paid" ||
+    escrowStatus === "released" ||
+    orderStatus === "completed" ||
+    orderStatus === "delivered"
   ) {
     txStatus = "successful";
   } else {
     txStatus = "pending";
   }
 
-  const rate = order.commissionRate ?? defaultCommissionRate;
+  const rate = numericValue(order.commissionRate) ?? defaultCommissionRate;
   const commission =
-    order.commissionAmount !== undefined
-      ? order.commissionAmount
-      : Math.round(goodsAmount * rate * 100) / 100;
+    numericValue(order.commissionAmount) ?? Math.round(goodsAmount * rate * 100) / 100;
   const shopPayout =
-    order.escrow?.shopPayout !== undefined
-      ? order.escrow.shopPayout
-      : Math.max(0, Math.round((goodsAmount - commission) * 100) / 100);
+    numericValue(order.escrow?.shopPayout) ?? Math.max(0, Math.round((goodsAmount - commission) * 100) / 100);
 
   return {
     txStatus,
@@ -154,6 +165,6 @@ export function classifyOrderTransaction(order: {
     commission,
     commissionRate: rate,
     shopPayout,
-    paymentMethod: (order.paymentMethod || "cash").toLowerCase(),
+    paymentMethod: normalizedValue(order.paymentMethod) || "cash",
   };
 }

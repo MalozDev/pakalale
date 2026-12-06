@@ -1,10 +1,23 @@
-import { connectToDatabase } from "@/lib/mongodb";
-import Notification from "@/models/Notification";
+import { NotificationType } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
 import { invalidateCache } from "@/lib/cache";
 
 /** Minimal shape of the Socket.IO server exposed by server.ts on globalThis. */
 type IoLike = {
   to: (room: string) => { emit: (event: string, payload: unknown) => unknown };
+};
+
+const NOTIFICATION_TYPE_FROM_API: Record<
+  "message" | "like" | "comment" | "review" | "shop" | "order" | "system",
+  NotificationType
+> = {
+  message: NotificationType.Message,
+  like: NotificationType.Like,
+  comment: NotificationType.Comment,
+  review: NotificationType.Review,
+  shop: NotificationType.Shop,
+  order: NotificationType.Order,
+  system: NotificationType.System,
 };
 
 function getIo(): IoLike | null {
@@ -17,7 +30,7 @@ async function emitUnreadCount(userId: string) {
   const io = getIo();
   if (!io) return;
   try {
-    const unreadCount = await Notification.countDocuments({ userId, isRead: false });
+    const unreadCount = await prisma.notification.count({ where: { userId, isRead: false } });
     io.to(`user:${userId}`).emit("new_notification", { userId, unreadCount });
   } catch (e) {
     console.error("Failed to emit notification count:", e);
@@ -37,15 +50,15 @@ export async function createNotification(data: {
   relatedId?: string;
 }) {
   try {
-    await connectToDatabase();
-    const notif = await Notification.create({
-      userId: data.userId,
-      type: data.type,
-      title: data.title,
-      message: data.message,
-      actionUrl: data.actionUrl || undefined,
-      relatedId: data.relatedId || undefined,
-      isRead: false,
+    const notif = await prisma.notification.create({
+      data: {
+        userId: data.userId,
+        type: NOTIFICATION_TYPE_FROM_API[data.type],
+        title: data.title,
+        message: data.message,
+        actionUrl: data.actionUrl || undefined,
+        relatedId: data.relatedId || undefined,
+      },
     });
     invalidateCache(`notif:${data.userId}`);
     await emitUnreadCount(data.userId);
@@ -71,17 +84,16 @@ export async function createBulkNotifications(
   }
 ) {
   try {
-    await connectToDatabase();
-    const docs = userIds.map((userId) => ({
-      userId,
-      type: data.type,
-      title: data.title,
-      message: data.message,
-      actionUrl: data.actionUrl || undefined,
-      relatedId: data.relatedId || undefined,
-      isRead: false,
-    }));
-    await Notification.insertMany(docs);
+    await prisma.notification.createMany({
+      data: userIds.map((userId) => ({
+        userId,
+        type: NOTIFICATION_TYPE_FROM_API[data.type],
+        title: data.title,
+        message: data.message,
+        actionUrl: data.actionUrl || undefined,
+        relatedId: data.relatedId || undefined,
+      })),
+    });
     userIds.forEach((uid) => invalidateCache(`notif:${uid}`));
     await Promise.all(userIds.map((uid) => emitUnreadCount(uid)));
   } catch (e) {

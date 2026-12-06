@@ -1,15 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
-import mongoose from "mongoose";
-import { connectToDatabase } from "@/lib/mongodb";
+import { UserRole } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
 import { requireAdmin } from "@/lib/adminAuth";
-import User from "@/models/User";
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export async function POST(request: NextRequest) {
   try {
     const auth = await requireAdmin(request, "users:read");
     if (auth.response) return auth.response;
 
-    await connectToDatabase();
     const body = await request.json();
     const requestedIds: unknown =
       body && typeof body === "object" ? (body as { userIds?: unknown }).userIds : undefined;
@@ -18,7 +18,7 @@ export async function POST(request: NextRequest) {
       !Array.isArray(requestedIds) ||
       requestedIds.length > 2000 ||
       !requestedIds.every(
-        (id): id is string => typeof id === "string" && mongoose.isValidObjectId(id)
+        (id): id is string => typeof id === "string" && UUID_PATTERN.test(id)
       )
     ) {
       return NextResponse.json({ error: "Invalid online user IDs" }, { status: 400 });
@@ -29,15 +29,16 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ users: [] });
     }
 
-    const users = await User.find({ _id: { $in: userIds } })
-      .select("firstName lastName role")
-      .lean();
+    const users = await prisma.user.findMany({
+      where: { id: { in: userIds } },
+      select: { id: true, firstName: true, lastName: true, role: true },
+    });
 
     return NextResponse.json({
       users: users.map((user) => ({
-        id: user._id.toString(),
+        id: user.id,
         name: `${user.firstName} ${user.lastName}`.trim(),
-        role: user.role,
+        role: user.role === UserRole.ShopOwner ? "shop_owner" : user.role.toLowerCase(),
       })),
     });
   } catch (error) {

@@ -1,57 +1,48 @@
-import dotenv from "dotenv";
-import mongoose from "mongoose";
+import "dotenv/config";
 import bcrypt from "bcryptjs";
-import User from "../src/models/User";
+import { prisma } from "../src/lib/prisma";
 
-dotenv.config({ path: ".env", override: true });
+async function main() {
+  const email = process.env.ADMIN_SEED_EMAIL?.trim().toLowerCase();
+  const password = process.env.ADMIN_SEED_PASSWORD;
+  if (!email || !password) throw new Error("Set ADMIN_SEED_EMAIL and ADMIN_SEED_PASSWORD before provisioning an administrator");
+  if (password.length < 12) throw new Error("ADMIN_SEED_PASSWORD must be at least 12 characters");
 
-const MONGODB_URI = process.env.MONGODB_URI || "mongodb://localhost:27017/pakalale";
-
-const ADMIN_EMAIL = "nchimunyaproject@gmail.com";
-const ADMIN_PASSWORD = process.env.ADMIN_SEED_PASSWORD || "77Nchimunya77";
-
-async function createAdmin() {
-  try {
-    await mongoose.connect(MONGODB_URI);
-
-    const hashedPassword = await bcrypt.hash(ADMIN_PASSWORD, 12);
-    const email = ADMIN_EMAIL.trim().toLowerCase();
-
-    const admin = await User.findOneAndUpdate(
-      { email },
-      {
-        $set: {
-          email,
-          password: hashedPassword,
-          firstName: "Nchimunya",
-          lastName: "Admin",
-          role: "admin",
-          adminRole: "super_admin",
-          status: "active",
-          isVerified: true,
-          emailVerified: true,
-          authProvider: "email",
-        },
-      },
-      { upsert: true, returnDocument: "after", setDefaultsOnInsert: true }
-    );
-
-    console.log(
-      JSON.stringify({
-        ok: true,
-        id: admin._id.toString(),
-        email: admin.email,
-        role: admin.role,
-        isVerified: admin.isVerified,
-        emailVerified: admin.emailVerified,
-      })
-    );
-  } catch (error) {
-    console.error("Failed to create admin user:", error);
-    process.exitCode = 1;
-  } finally {
-    await mongoose.disconnect();
-  }
+  const existing = await prisma.user.findUnique({ where: { email } });
+  const passwordHash = await bcrypt.hash(password, 12);
+  const user = await prisma.user.upsert({
+    where: { email },
+    create: {
+      email,
+      passwordHash,
+      firstName: process.env.ADMIN_SEED_FIRST_NAME?.trim() || "Platform",
+      lastName: process.env.ADMIN_SEED_LAST_NAME?.trim() || "Administrator",
+      role: "Admin",
+      adminRole: "SuperAdmin",
+      status: "Active",
+      isVerified: true,
+      emailVerifiedAt: new Date(),
+      authProvider: "email",
+    },
+    update: {
+      passwordHash,
+      role: "Admin",
+      adminRole: "SuperAdmin",
+      status: "Active",
+      isVerified: true,
+      emailVerifiedAt: new Date(),
+      passwordChangedAt: new Date(),
+    },
+    select: { id: true, email: true, role: true },
+  });
+  console.log(JSON.stringify({ ok: true, id: user.id, email: user.email, role: user.role, promotedExisting: Boolean(existing) }));
 }
 
-createAdmin();
+main()
+  .catch((error) => {
+    console.error("Failed to provision administrator:", error);
+    process.exitCode = 1;
+  })
+  .finally(async () => {
+    await prisma.$disconnect();
+  });

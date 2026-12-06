@@ -1,6 +1,6 @@
 # Pakalale
 
-## Before you do anything,ensure you create .env file for our backend connection
+Create a local `.env` file for PostgreSQL and the services you enable. Never commit credentials.
 
 ## Run Locally
 ## method 1
@@ -15,14 +15,25 @@ npm run dev
 
 Open [http://localhost:3000](http://localhost:3000).
 
-The app uses `MONGODB_URI` to connect to MongoDB. Without it, the app tries `mongodb://localhost:27017/pakalale`. For image uploads, configure `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET`.
+The relational database is PostgreSQL via Prisma. Set `DATABASE_URL` to your PostgreSQL connection string before starting the app. For image uploads, configure `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, and `CLOUDINARY_API_SECRET`.
+
+Initialize or update the database with Prisma, then add baseline location/platform configuration:
+
+```bash
+npm run db:validate
+npm run db:generate
+npx prisma migrate deploy
+npm run db:seed
+```
+
+The seed command creates the Lusaka → CBD location hierarchy and its market locations. Provision administrator accounts separately with `npm run db:create-admin` and the `ADMIN_SEED_*` environment variables.
 
 ## method 2 Run with Docker
 
 Install Docker, then create a `.env` file in the project directory with the settings needed for your environment. For example:
 
 ```env
-MONGODB_URI=mongodb+srv://<username>:<password>@<cluster>/<database>
+DATABASE_URL=postgresql://<username>:<password>@<host>:5432/<database>?sslmode=require
 NEXTAUTH_SECRET=replace-with-a-random-secret
 APP_URL=https://your-domain.example
 GOOGLE_CLIENT_ID=your-google-oauth-client-id
@@ -46,4 +57,4 @@ docker build -t pakalale .
 docker run --rm --name pakalale --env-file .env -p 3000:3000 pakalale
 ```
 
-Open [http://localhost:3000](http://localhost:3000). The container runs the production build and the custom server, including Socket.IO. Docker does not start MongoDB for you: `MONGODB_URI` must point to a database reachable from inside the container. In particular, `localhost` inside the container refers to the container itself, not the host machine.
+Open [http://localhost:3000](http://localhost:3000). The container runs the production build and custom server, including Socket.IO. The PostgreSQL server must be reachable at `DATABASE_URL`; `localhost` inside the container refers to the container itself, not the host machine.

@@ -1,0 +1,1 @@
+export const DELIVERY_INTEGRATION_ENABLED = false;

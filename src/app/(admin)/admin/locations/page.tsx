@@ -37,14 +37,13 @@ interface LocationRow {
   name: string;
   slug: string;
   description: string;
-  category: string;
   locationType: string;
+  parentLocationId: string | null;
   hierarchy: {
     country?: string;
     province?: string;
-    district?: string;
-    town?: string;
-    area?: string;
+    cluster?: string;
+    location?: string;
   };
   status: "active" | "coming_soon" | "inactive";
   launchedAt?: string;
@@ -92,8 +91,7 @@ interface Summary {
   comingSoonLocations: number;
   inactiveLocations: number;
   totalProvinces: number;
-  totalDistricts: number;
-  totalTowns: number;
+  totalClusters: number;
   totalPhysicalVisits: number;
   totalRemoteVisits: number;
 }
@@ -101,22 +99,18 @@ interface Summary {
 const DEFAULT_FORM = {
   name: "",
   slug: "",
-  category: "University",
-  locationType: "campus",
+  nodeType: "province",
+  provinceId: "",
+  clusterId: "",
   status: "active",
-  country: "Zambia",
-  province: "Copperbelt",
-  district: "Kitwe",
-  town: "Kitwe",
-  area: "",
   description: "",
   radiusKm: "3.5",
   boundsLabel: "",
-  lat: "-12.8056",
-  lng: "28.2397",
+  lat: "-15.4167",
+  lng: "28.2833",
   hours: "6:00 AM - 10:00 PM",
   contact: "",
-  specialties: "Electronics, Books & Stationery, Food & Snacks",
+  specialties: "Retail, Services, Food",
 };
 
 export default function AdminLocationsPage() {
@@ -128,9 +122,9 @@ export default function AdminLocationsPage() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState("all");
-  const [categoryFilter, setCategoryFilter] = useState("all");
 
-  const [selectedSlug, setSelectedSlug] = useState<string>("cbu");
+
+  const [selectedSlug, setSelectedSlug] = useState<string>("town-center");
   const [detailLoc, setDetailLoc] = useState<LocationRow | null>(null);
   const [detailAnalytics, setDetailAnalytics] = useState<LocationDetailAnalytics | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
@@ -146,7 +140,6 @@ export default function AdminLocationsPage() {
     const params = new URLSearchParams();
     if (search) params.set("search", search);
     if (statusFilter !== "all") params.set("status", statusFilter);
-    if (categoryFilter !== "all") params.set("category", categoryFilter);
     fetch(`/api/admin/locations?${params}`)
       .then((res) => res.json())
       .then((data) => {
@@ -163,7 +156,7 @@ export default function AdminLocationsPage() {
     return () => {
       active = false;
     };
-  }, [search, statusFilter, categoryFilter, reloadTick]);
+  }, [search, statusFilter, reloadTick]);
 
   useEffect(() => {
     if (!selectedSlug) return;
@@ -184,25 +177,28 @@ export default function AdminLocationsPage() {
     };
   }, [selectedSlug, reloadTick]);
 
-  const openCreateModal = () => {
+  const openCreateModal = (nodeType: string = "province", parentId?: string) => {
     setEditingId(null);
-    setForm(DEFAULT_FORM);
+    const parent = parentId ? locations.find((location) => location.id === parentId) : undefined;
+    setForm({
+      ...DEFAULT_FORM,
+      nodeType,
+      provinceId: nodeType === "cluster" ? parentId || "" : nodeType === "location" ? parent?.parentLocationId || "" : "",
+      clusterId: nodeType === "location" ? parentId || "" : "",
+    });
     setModalOpen(true);
   };
 
   const openEditModal = (loc: LocationRow) => {
     setEditingId(loc.id);
+    const parent = loc.parentLocationId ? locations.find((location) => location.id === loc.parentLocationId) : undefined;
     setForm({
       name: loc.name,
       slug: loc.slug,
-      category: loc.category || "Market",
-      locationType: loc.locationType || "area",
+      nodeType: loc.locationType === "province" ? "province" : loc.locationType === "cluster" ? "cluster" : "location",
+      provinceId: loc.locationType === "cluster" ? loc.parentLocationId || "" : loc.locationType === "area" ? parent?.parentLocationId || "" : "",
+      clusterId: loc.locationType === "area" ? loc.parentLocationId || "" : "",
       status: loc.status || "active",
-      country: loc.hierarchy?.country || "Zambia",
-      province: loc.hierarchy?.province || "",
-      district: loc.hierarchy?.district || "",
-      town: loc.hierarchy?.town || "",
-      area: loc.hierarchy?.area || "",
       description: loc.description || "",
       radiusKm: String(loc.boundaries?.radiusKm || 3.5),
       boundsLabel: loc.boundaries?.boundsLabel || "",
@@ -219,29 +215,27 @@ export default function AdminLocationsPage() {
     e.preventDefault();
     setSaving(true);
     try {
+      const parentId = form.nodeType === "cluster"
+        ? form.provinceId
+        : form.nodeType === "location"
+          ? form.clusterId
+          : null;
       const payload = {
         ...(editingId ? { locationId: editingId } : {}),
         name: form.name,
         slug: form.slug,
-        category: form.category,
-        locationType: form.locationType,
+        nodeType: form.nodeType,
+        parentId,
         status: form.status,
         description: form.description,
-        hierarchy: {
-          country: form.country,
-          province: form.province,
-          district: form.district,
-          town: form.town,
-          area: form.area,
-        },
-        boundaries: {
-          radiusKm: Number(form.radiusKm) || 3.5,
-          boundsLabel: form.boundsLabel,
-        },
-        coordinates: {
-          lat: Number(form.lat),
-          lng: Number(form.lng),
-        },
+        radiusKm: Number(form.radiusKm) || 3.5,
+        boundsLabel: form.boundsLabel,
+        ...(form.nodeType === "location" ? {
+          coordinates: {
+            lat: Number(form.lat),
+            lng: Number(form.lng),
+          },
+        } : {}),
         hours: form.hours,
         contact: form.contact,
         specialties: form.specialties
@@ -257,7 +251,7 @@ export default function AdminLocationsPage() {
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to save location");
-      toast.success(editingId ? "Location updated" : "Location launched");
+      toast.success(editingId ? "Hierarchy entry updated" : "Hierarchy entry created");
       setModalOpen(false);
       setReloadTick((t) => t + 1);
     } catch (err) {
@@ -287,7 +281,6 @@ export default function AdminLocationsPage() {
     const params = new URLSearchParams({ format: "csv" });
     if (search) params.set("search", search);
     if (statusFilter !== "all") params.set("status", statusFilter);
-    if (categoryFilter !== "all") params.set("category", categoryFilter);
     window.open(`/api/admin/locations?${params.toString()}`, "_blank");
   };
 
@@ -306,14 +299,14 @@ export default function AdminLocationsPage() {
             Locations &amp; Market Launches
           </h1>
           <p className="text-xs text-muted-foreground">
-            Launch new operating markets starting with Copperbelt University (CBU) and monitor privacy-conscious user activity
+            Launch new operating markets starting with Lusaka and monitor privacy-conscious user activity
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
           {canWrite && (
-            <Button size="sm" onClick={openCreateModal}>
+            <Button size="sm" onClick={() => openCreateModal("province")}>
               <Plus className="h-3.5 w-3.5 mr-1.5" />
-              Launch Location
+              Add Province
             </Button>
           )}
           <Button size="sm" variant="outline" onClick={exportCsv}>
@@ -329,7 +322,7 @@ export default function AdminLocationsPage() {
           <Card><CardContent className="p-3"><p className="text-[10px] text-muted-foreground">Total Locations</p><p className="text-lg font-bold">{summary.totalLocations}</p></CardContent></Card>
           <Card><CardContent className="p-3"><p className="text-[10px] text-muted-foreground">Active Markets</p><p className="text-lg font-bold text-emerald-600">{summary.activeLocations}</p></CardContent></Card>
           <Card><CardContent className="p-3"><p className="text-[10px] text-muted-foreground">Coming Soon</p><p className="text-lg font-bold text-amber-600">{summary.comingSoonLocations}</p></CardContent></Card>
-          <Card><CardContent className="p-3"><p className="text-[10px] text-muted-foreground">Provinces / Districts</p><p className="text-lg font-bold">{summary.totalProvinces} / {summary.totalDistricts}</p></CardContent></Card>
+          <Card><CardContent className="p-3"><p className="text-[10px] text-muted-foreground">Provinces / Clusters</p><p className="text-lg font-bold">{summary.totalProvinces} / {summary.totalClusters}</p></CardContent></Card>
           <Card><CardContent className="p-3"><p className="text-[10px] text-muted-foreground flex items-center gap-1"><Navigation className="h-3 w-3 text-emerald-500" /> Permitted Physical</p><p className="text-lg font-bold text-emerald-600">{summary.totalPhysicalVisits}</p></CardContent></Card>
           <Card><CardContent className="p-3"><p className="text-[10px] text-muted-foreground flex items-center gap-1"><Globe className="h-3 w-3 text-brand" /> Remote Browsing</p><p className="text-lg font-bold text-brand">{summary.totalRemoteVisits}</p></CardContent></Card>
         </div>
@@ -347,12 +340,11 @@ export default function AdminLocationsPage() {
               <span className="text-[10px] text-muted-foreground">Click a pin to inspect</span>
             </div>
             <ZambiaLocationMap
-              locations={locations.map((l) => ({
+              locations={locations.filter((location) => location.locationType === "area").map((l) => ({
                 id: l.id,
                 name: l.name,
                 slug: l.slug,
                 status: l.status,
-                category: l.category,
                 shopCount: l.shopCount,
                 activeUsers: l.activeUsers,
                 physicalVisits: l.analytics.physicalVisits,
@@ -385,10 +377,10 @@ export default function AdminLocationsPage() {
                       <Badge variant="secondary" className={`text-[10px] capitalize ${statusBadge(detailLoc.status)}`}>
                         {detailLoc.status.replace("_", " ")}
                       </Badge>
-                      <Badge variant="outline" className="text-[10px]">{detailLoc.category}</Badge>
+
                     </div>
                     <p className="text-[11px] text-muted-foreground mt-0.5">
-                      {[detailLoc.hierarchy?.country, detailLoc.hierarchy?.province, detailLoc.hierarchy?.district, detailLoc.hierarchy?.town, detailLoc.hierarchy?.area]
+                      {[detailLoc.hierarchy?.country, detailLoc.hierarchy?.province, detailLoc.hierarchy?.cluster, detailLoc.hierarchy?.location]
                         .filter(Boolean)
                         .join(" → ") || "Location hierarchy not configured"}
                       {detailLoc.boundaries?.radiusKm ? ` · ${detailLoc.boundaries.radiusKm} km radius` : ""}
@@ -488,18 +480,13 @@ export default function AdminLocationsPage() {
                   </div>
                   <div className="p-2.5 rounded-lg bg-muted/30 space-y-1">
                     <p className="font-semibold text-[11px]">Searches &amp; Interests</p>
-                    {!detailAnalytics?.topSearches.length && !detailAnalytics?.topCategories.length ? (
+                    {!detailAnalytics?.topSearches.length ? (
                       <p className="text-[10px] text-muted-foreground">No location searches yet</p>
                     ) : (
                       <div className="flex flex-wrap gap-1">
                         {detailAnalytics?.topSearches.map((s) => (
                           <Badge key={s.query} variant="secondary" className="text-[9px]">
                             {s.query} ({s.count})
-                          </Badge>
-                        ))}
-                        {detailAnalytics?.topCategories.map((c) => (
-                          <Badge key={c.category} variant="outline" className="text-[9px]">
-                            {c.category} ({c.count})
                           </Badge>
                         ))}
                       </div>
@@ -517,7 +504,7 @@ export default function AdminLocationsPage() {
         <div className="relative flex-1">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
           <Input
-            placeholder="Search locations by name, province, district, or town..."
+            placeholder="Search locations by name, province, or cluster..."
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             className="pl-9"
@@ -533,18 +520,6 @@ export default function AdminLocationsPage() {
           <option value="coming_soon">Coming Soon</option>
           <option value="inactive">Inactive</option>
         </select>
-        <select
-          value={categoryFilter}
-          onChange={(e) => setCategoryFilter(e.target.value)}
-          className="h-9 rounded-md border border-input bg-background px-3 text-xs"
-        >
-          <option value="all">All Categories</option>
-          <option value="University">University</option>
-          <option value="Campus">Campus</option>
-          <option value="Market">Market</option>
-          <option value="Town">Town</option>
-          <option value="Shopping Area">Shopping Area</option>
-        </select>
       </div>
 
       {/* All Launched Locations List */}
@@ -553,45 +528,89 @@ export default function AdminLocationsPage() {
           <Loader2 className="h-6 w-6 animate-spin text-brand" />
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {locations.map((loc) => (
-            <Card
-              key={loc.id}
-              className={`cursor-pointer transition-colors ${
-                selectedSlug === loc.slug ? "border-brand ring-1 ring-brand/30" : "hover:border-primary/30"
-              }`}
-              onClick={() => setSelectedSlug(loc.slug)}
-            >
-              <CardContent className="p-4 space-y-2.5">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <div className="flex items-center gap-2 flex-wrap">
-                      <h3 className="font-semibold text-sm">{loc.name}</h3>
-                      <Badge variant="secondary" className={`text-[9px] capitalize ${statusBadge(loc.status)}`}>
-                        {loc.status.replace("_", " ")}
-                      </Badge>
-                      <Badge variant="outline" className="text-[9px]">{loc.category}</Badge>
-                    </div>
-                    <p className="text-[10px] text-muted-foreground mt-0.5">
-                      {[loc.hierarchy?.province, loc.hierarchy?.district, loc.hierarchy?.town]
-                        .filter(Boolean)
-                        .join(" · ") || loc.slug}
-                    </p>
+        <div className="space-y-4">
+          {locations.filter((location) => location.locationType === "province").map((province) => {
+            const clusters = locations.filter((location) => location.locationType === "cluster" && location.parentLocationId === province.id);
+            return (
+            <div key={province.id} className="space-y-2">
+              <div className="flex items-center justify-between border-b border-border pb-1">
+                <h3 className="text-sm font-bold text-foreground">{province.name} Province</h3>
+                {canWrite && (
+                  <div className="flex gap-1">
+                    <Button size="sm" variant="outline" onClick={() => openCreateModal("cluster", province.id)}>
+                      <Plus className="h-3 w-3 mr-1" /> Cluster
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => openEditModal(province)}>
+                      <Edit3 className="h-3 w-3 mr-1" /> Edit
+                    </Button>
                   </div>
-                  <span className="text-xs font-bold text-brand shrink-0">K{loc.revenue.toLocaleString()}</span>
-                </div>
+                )}
+              </div>
+              {clusters.map((cluster) => {
+                const marketLocations = locations.filter((location) => location.locationType === "area" && location.parentLocationId === cluster.id);
+                return (
+                <div key={cluster.id} className="ml-4 space-y-2 border-l border-border pl-3">
+                  <div className="flex items-center justify-between">
+                    <h4 className="text-xs font-semibold text-muted-foreground">{cluster.name} Cluster</h4>
+                    {canWrite && (
+                      <div className="flex gap-1">
+                        <Button size="sm" variant="outline" onClick={() => openCreateModal("location", cluster.id)}>
+                          <Plus className="h-3 w-3 mr-1" /> Location
+                        </Button>
+                        <Button size="sm" variant="ghost" onClick={() => openEditModal(cluster)}>
+                          <Edit3 className="h-3 w-3 mr-1" /> Edit
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {marketLocations.map((loc) => (
+                      <Card
+                        key={loc.id}
+                        className={`cursor-pointer transition-colors ${
+                          selectedSlug === loc.slug ? "border-brand ring-1 ring-brand/30" : "hover:border-primary/30"
+                        }`}
+                        onClick={() => setSelectedSlug(loc.slug)}
+                      >
+                        <CardContent className="p-4 space-y-2.5">
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <h3 className="font-semibold text-sm">{loc.name}</h3>
+                                <Badge variant="secondary" className={`text-[9px] capitalize ${statusBadge(loc.status)}`}>
+                                  {loc.status.replace("_", " ")}
+                                </Badge>
 
-                <p className="text-xs text-muted-foreground line-clamp-2">{loc.description}</p>
+                              </div>
+                              <p className="text-[10px] text-muted-foreground mt-0.5">
+                                {[loc.hierarchy?.province || province.name,
+                                  loc.hierarchy?.cluster || cluster.name,
+                                  loc.name]
+                                  .filter(Boolean)
+                                  .join(" → ") || loc.slug}
+                              </p>
+                            </div>
+                            <span className="text-xs font-bold text-brand shrink-0">K{loc.revenue.toLocaleString()}</span>
+                          </div>
 
-                <div className="grid grid-cols-4 gap-2 pt-1 text-[10px] text-muted-foreground">
-                  <span className="flex items-center gap-1"><Users className="h-3 w-3" /> {loc.registeredUsers} users</span>
-                  <span className="flex items-center gap-1"><Store className="h-3 w-3" /> {loc.shopCount} shops</span>
-                  <span className="flex items-center gap-1"><Package className="h-3 w-3" /> {loc.productCount} items</span>
-                  <span className="flex items-center gap-1"><TrendingUp className="h-3 w-3" /> {loc.analytics.totalVisits} visits</span>
+                          <p className="text-xs text-muted-foreground line-clamp-2">{loc.description}</p>
+
+                          <div className="grid grid-cols-4 gap-2 pt-1 text-[10px] text-muted-foreground">
+                            <span className="flex items-center gap-1"><Users className="h-3 w-3" /> {loc.registeredUsers} users</span>
+                            <span className="flex items-center gap-1"><Store className="h-3 w-3" /> {loc.shopCount} shops</span>
+                            <span className="flex items-center gap-1"><Package className="h-3 w-3" /> {loc.productCount} items</span>
+                            <span className="flex items-center gap-1"><TrendingUp className="h-3 w-3" /> {loc.analytics.totalVisits} visits</span>
+                          </div>
+                        </CardContent>
+                      </Card>
+                    ))}
+                  </div>
                 </div>
-              </CardContent>
-            </Card>
-          ))}
+                );
+              })}
+            </div>
+            );
+          })}
         </div>
       )}
 
@@ -604,7 +623,7 @@ export default function AdminLocationsPage() {
           >
             <div className="flex items-center justify-between">
               <h2 className="font-bold text-base">
-                {editingId ? "Edit Location" : "Launch New Marketplace Location"}
+                {editingId ? "Edit Hierarchy Entry" : "Add to Marketplace Hierarchy"}
               </h2>
               <button onClick={() => setModalOpen(false)} className="p-1 rounded hover:bg-muted">
                 <X className="h-4 w-4" />
@@ -613,54 +632,37 @@ export default function AdminLocationsPage() {
             <form onSubmit={handleSaveLocation} className="space-y-3">
               <div className="grid grid-cols-2 gap-2.5">
                 <div className="space-y-1">
-                  <Label className="text-xs">Location Name</Label>
+                  <Label className="text-xs">{form.nodeType === "province" ? "Province Name" : form.nodeType === "cluster" ? "Cluster Name" : "Location Name"}</Label>
                   <Input
                     required
                     value={form.name}
                     onChange={(e) => setForm((p) => ({ ...p, name: e.target.value }))}
-                    placeholder="e.g. Copperbelt University"
+                    placeholder={form.nodeType === "province" ? "e.g. Lusaka" : form.nodeType === "cluster" ? "e.g. CBD" : "e.g. Kamwala"}
                   />
                 </div>
                 <div className="space-y-1">
                   <Label className="text-xs">Slug</Label>
                   <Input
-                    required
                     disabled={Boolean(editingId)}
                     value={form.slug}
                     onChange={(e) => setForm((p) => ({ ...p, slug: e.target.value }))}
-                    placeholder="e.g. cbu"
+                    placeholder="Generated from name if left blank"
                   />
                 </div>
               </div>
 
               <div className="grid grid-cols-3 gap-2">
                 <div className="space-y-1">
-                  <Label className="text-xs">Category</Label>
-                  <select
-                    value={form.category}
-                    onChange={(e) => setForm((p) => ({ ...p, category: e.target.value }))}
-                    className="w-full h-9 rounded-md border border-input bg-background px-2 text-xs"
-                  >
-                    <option value="University">University</option>
-                    <option value="Campus">Campus</option>
-                    <option value="Market">Market</option>
-                    <option value="Town">Town</option>
-                    <option value="Shopping Area">Shopping Area</option>
-                  </select>
-                </div>
-                <div className="space-y-1">
                   <Label className="text-xs">Hierarchy Level</Label>
                   <select
-                    value={form.locationType}
-                    onChange={(e) => setForm((p) => ({ ...p, locationType: e.target.value }))}
+                    value={form.nodeType}
+                    disabled={Boolean(editingId)}
+                    onChange={(e) => setForm((p) => ({ ...p, nodeType: e.target.value, provinceId: "", clusterId: "" }))}
                     className="w-full h-9 rounded-md border border-input bg-background px-2 text-xs"
                   >
-                    <option value="campus">Campus</option>
-                    <option value="area">Area</option>
-                    <option value="town">Town/City</option>
-                    <option value="district">District</option>
                     <option value="province">Province</option>
-                    <option value="country">Country</option>
+                    <option value="cluster">Cluster</option>
+                    <option value="location">Market location</option>
                   </select>
                 </div>
                 <div className="space-y-1">
@@ -677,49 +679,61 @@ export default function AdminLocationsPage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                <div className="space-y-1"><Label className="text-[11px]">Province</Label><Input value={form.province} onChange={(e) => setForm((p) => ({ ...p, province: e.target.value }))} /></div>
-                <div className="space-y-1"><Label className="text-[11px]">District</Label><Input value={form.district} onChange={(e) => setForm((p) => ({ ...p, district: e.target.value }))} /></div>
-                <div className="space-y-1"><Label className="text-[11px]">Town/City</Label><Input value={form.town} onChange={(e) => setForm((p) => ({ ...p, town: e.target.value }))} /></div>
-                <div className="space-y-1"><Label className="text-[11px]">Area</Label><Input value={form.area} onChange={(e) => setForm((p) => ({ ...p, area: e.target.value }))} /></div>
-              </div>
+              {form.nodeType !== "province" && (
+                <div className="space-y-1">
+                  <Label className="text-xs">{form.nodeType === "cluster" ? "Province" : "Cluster"}</Label>
+                  <select
+                    required
+                    value={form.nodeType === "cluster" ? form.provinceId : form.clusterId}
+                    onChange={(e) => {
+                      const parentId = e.target.value;
+                      setForm((current) => form.nodeType === "cluster"
+                        ? { ...current, provinceId: parentId }
+                        : { ...current, clusterId: parentId, provinceId: locations.find((location) => location.id === parentId)?.parentLocationId || "" });
+                    }}
+                    className="w-full h-9 rounded-md border border-input bg-background px-2 text-xs"
+                  >
+                    <option value="">Select {form.nodeType === "cluster" ? "province" : "cluster"}</option>
+                    {(form.nodeType === "cluster"
+                      ? locations.filter((location) => location.locationType === "province")
+                      : locations.filter((location) => location.locationType === "cluster" && location.parentLocationId === form.provinceId)
+                    ).map((parent) => (
+                      <option key={parent.id} value={parent.id}>{parent.name}</option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
-              <div className="space-y-1">
-                <Label className="text-xs">Description</Label>
-                <Textarea
-                  required
-                  rows={2}
-                  value={form.description}
-                  onChange={(e) => setForm((p) => ({ ...p, description: e.target.value }))}
-                />
-              </div>
-
-              <div className="grid grid-cols-3 gap-2">
-                <div className="space-y-1"><Label className="text-[11px]">Latitude</Label><Input value={form.lat} onChange={(e) => setForm((p) => ({ ...p, lat: e.target.value }))} /></div>
-                <div className="space-y-1"><Label className="text-[11px]">Longitude</Label><Input value={form.lng} onChange={(e) => setForm((p) => ({ ...p, lng: e.target.value }))} /></div>
-                <div className="space-y-1"><Label className="text-[11px]">Boundary (km)</Label><Input value={form.radiusKm} onChange={(e) => setForm((p) => ({ ...p, radiusKm: e.target.value }))} /></div>
-              </div>
-
-              <div className="space-y-1">
-                <Label className="text-xs">Boundary Description</Label>
-                <Input
-                  value={form.boundsLabel}
-                  onChange={(e) => setForm((p) => ({ ...p, boundsLabel: e.target.value }))}
-                  placeholder="e.g. CBU Main Campus, Jambo Drive & Riverside"
-                />
-              </div>
-
-              <div className="space-y-1">
-                <Label className="text-xs">Specialties (comma-separated)</Label>
-                <Input
-                  value={form.specialties}
-                  onChange={(e) => setForm((p) => ({ ...p, specialties: e.target.value }))}
-                />
-              </div>
+              {form.nodeType === "location" && (
+                <>
+                  <div className="space-y-1">
+                    <Label className="text-xs">Description</Label>
+                    <Textarea
+                      required
+                      rows={2}
+                      value={form.description}
+                      onChange={(e) => setForm((p) => ({ ...p, description: e.target.value }))}
+                    />
+                  </div>
+                  <div className="grid grid-cols-3 gap-2">
+                    <div className="space-y-1"><Label className="text-[11px]">Latitude</Label><Input value={form.lat} onChange={(e) => setForm((p) => ({ ...p, lat: e.target.value }))} /></div>
+                    <div className="space-y-1"><Label className="text-[11px]">Longitude</Label><Input value={form.lng} onChange={(e) => setForm((p) => ({ ...p, lng: e.target.value }))} /></div>
+                    <div className="space-y-1"><Label className="text-[11px]">Boundary (km)</Label><Input value={form.radiusKm} onChange={(e) => setForm((p) => ({ ...p, radiusKm: e.target.value }))} /></div>
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs">Boundary Description</Label>
+                    <Input value={form.boundsLabel} onChange={(e) => setForm((p) => ({ ...p, boundsLabel: e.target.value }))} placeholder="e.g. CBD Central Business District" />
+                  </div>
+                  <div className="space-y-1">
+                    <Label className="text-xs">Specialties (comma-separated)</Label>
+                    <Input value={form.specialties} onChange={(e) => setForm((p) => ({ ...p, specialties: e.target.value }))} />
+                  </div>
+                </>
+              )}
 
               <Button type="submit" className="w-full" disabled={saving}>
                 {saving ? <Loader2 className="h-4 w-4 animate-spin mr-1.5" /> : null}
-                {editingId ? "Save Changes" : "Launch Location"}
+                {editingId ? "Save Changes" : form.nodeType === "province" ? "Create Province" : form.nodeType === "cluster" ? "Create Cluster" : "Create Location"}
               </Button>
             </form>
           </div>

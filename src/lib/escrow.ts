@@ -1,5 +1,4 @@
-import mongoose from "mongoose";
-import Order from "@/models/Order";
+import { prisma } from "@/lib/prisma";
 
 /**
  * Escrow settlement.
@@ -37,35 +36,32 @@ const EMPTY: Settlement = {
   cash: false,
 };
 
-export async function settleOrderPayment(orderId: mongoose.Types.ObjectId | string): Promise<Settlement> {
-  const order = await Order.findById(orderId)
-    .select("escrow subtotal deliveryFee total paymentMethod")
-    .lean();
+export async function settleOrderPayment(orderId: string | { toString(): string }): Promise<Settlement> {
+  const id = typeof orderId === "string" ? orderId : orderId.toString();
+  const order = await prisma.order.findUnique({
+    where: { id },
+    include: { escrow: true },
+  });
   if (!order?.escrow) return EMPTY;
 
   const { escrow } = order;
-  if (escrow.status === "held") {
-    const shopPayout = escrow.goodsAmount || order.subtotal || order.total;
-    const courierPayout = escrow.deliveryFee || order.deliveryFee || 0;
-    const claimed = await Order.findOneAndUpdate(
-      { _id: order._id, "escrow.status": "held" },
-      {
-        $set: {
-          "escrow.status": "released",
-          "escrow.shopPayout": shopPayout,
-          "escrow.courierPayout": courierPayout,
-          "escrow.releasedAt": new Date(),
-        },
+  if (escrow.status === "Held") {
+    const shopPayout = Number(escrow.goodsAmount) || Number(order.subtotal) || Number(order.total);
+    const courierPayout = Number(escrow.deliveryFee) || Number(order.deliveryFee) || 0;
+    const claimed = await prisma.orderEscrow.updateMany({
+      where: { orderId: id, status: "Held" },
+      data: {
+        status: "Released",
+        shopPayout,
+        courierPayout,
+        releasedAt: new Date(),
       },
-      { new: true }
-    )
-      .select("escrow")
-      .lean();
-    if (!claimed) return { ...EMPTY, status: "released" };
+    });
+    if (claimed.count !== 1) return { ...EMPTY, status: "released" };
     return {
       changed: true,
       status: "released",
-      amount: escrow.amount,
+      amount: Number(escrow.amount),
       goodsAmount: shopPayout,
       deliveryFee: courierPayout,
       shopPayout,
@@ -74,21 +70,18 @@ export async function settleOrderPayment(orderId: mongoose.Types.ObjectId | stri
     };
   }
 
-  if (escrow.status === "cash") {
-    const claimed = await Order.findOneAndUpdate(
-      { _id: order._id, "escrow.status": "cash", "escrow.releasedAt": { $exists: false } },
-      { $set: { "escrow.releasedAt": new Date() } },
-      { new: true }
-    )
-      .select("escrow")
-      .lean();
+  if (escrow.status === "Cash") {
+    const claimed = await prisma.orderEscrow.updateMany({
+      where: { orderId: id, status: "Cash", releasedAt: null },
+      data: { releasedAt: new Date() },
+    });
     return {
-      changed: Boolean(claimed),
+      changed: claimed.count === 1,
       status: "cash",
-      amount: escrow.amount,
-      goodsAmount: escrow.goodsAmount,
+      amount: Number(escrow.amount),
+      goodsAmount: Number(escrow.goodsAmount),
       deliveryFee: 0,
-      shopPayout: escrow.goodsAmount,
+      shopPayout: Number(escrow.goodsAmount),
       courierPayout: 0,
       cash: true,
     };
@@ -96,27 +89,22 @@ export async function settleOrderPayment(orderId: mongoose.Types.ObjectId | stri
 
   return {
     changed: false,
-    status: escrow.status,
-    amount: escrow.amount,
-    goodsAmount: escrow.goodsAmount,
-    deliveryFee: escrow.deliveryFee,
-    shopPayout: escrow.shopPayout || 0,
-    courierPayout: escrow.courierPayout || 0,
+    status: escrow.status.toLowerCase() as Settlement["status"],
+    amount: Number(escrow.amount),
+    goodsAmount: Number(escrow.goodsAmount),
+    deliveryFee: Number(escrow.deliveryFee),
+    shopPayout: Number(escrow.shopPayout || 0),
+    courierPayout: Number(escrow.courierPayout || 0),
     cash: false,
   };
 }
 
 /** A cancelled order gives the customer their escrow back. */
-export async function refundOrderPayment(orderId: mongoose.Types.ObjectId | string): Promise<boolean> {
-  const order = await Order.findById(orderId).select("escrow").lean();
-  if (!order?.escrow || order.escrow.status !== "held") return false;
-
-  const claimed = await Order.findOneAndUpdate(
-    { _id: order._id, "escrow.status": "held" },
-    { $set: { "escrow.status": "refunded", "escrow.refundedAt": new Date() } },
-    { new: true }
-  )
-    .select("_id")
-    .lean();
-  return Boolean(claimed);
+export async function refundOrderPayment(orderId: string | { toString(): string }): Promise<boolean> {
+  const id = typeof orderId === "string" ? orderId : orderId.toString();
+  const claimed = await prisma.orderEscrow.updateMany({
+    where: { orderId: id, status: "Held" },
+    data: { status: "Refunded", refundedAt: new Date() },
+  });
+  return claimed.count === 1;
 }

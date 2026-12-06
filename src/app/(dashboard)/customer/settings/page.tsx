@@ -325,9 +325,9 @@ export default function SettingsPage() {
                                     fetch("/api/user/profile", {
                                       method: "PUT",
                                       headers: { "Content-Type": "application/json" },
-                                      body: JSON.stringify({ userId: user.id, location: locationName }),
+                                      body: JSON.stringify({ userId: user.id, location: locationName, latitude: position.coords.latitude, longitude: position.coords.longitude }),
                                     });
-                                    updateUser({ location: locationName });
+                                    updateUser({ location: locationName, latitude: position.coords.latitude, longitude: position.coords.longitude });
                                   }
                                 })
                                 .catch(() => {});

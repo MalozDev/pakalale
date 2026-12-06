@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
+import { prisma } from "@/lib/prisma";
 import { createEmailToken, normalizeEmail } from "@/lib/authTokens";
 import { appUrl, sendVerificationEmail } from "@/lib/email";
-import User from "@/models/User";
 
 const GENERIC = { message: "If that account needs confirming, a new link is on its way." };
 const attempts = new Map<string, { count: number; resetAt: number }>();
@@ -25,19 +24,33 @@ export async function POST(request: NextRequest) {
     const ip = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "unknown";
     if (limited(ip)) return NextResponse.json({ error: "Too many requests. Try again later." }, { status: 429 });
 
-    await connectToDatabase();
-    const user = await User.findOne({ email, emailVerified: false })
-      .select("+emailVerificationSentAt firstName email")
-      .lean();
-    if (!user || (user.emailVerificationSentAt && Date.now() - user.emailVerificationSentAt.getTime() < 60_000)) {
+    const user = await prisma.user.findUnique({
+      where: { email },
+      select: { id: true, email: true, firstName: true, emailVerifiedAt: true, emailVerificationSentAt: true },
+    });
+    if (!user || user.emailVerifiedAt || (user.emailVerificationSentAt && Date.now() - user.emailVerificationSentAt.getTime() < 60_000)) {
       return NextResponse.json(GENERIC);
     }
 
     const { token, hash } = createEmailToken();
-    await User.updateOne({ _id: user._id }, {
-      emailVerificationTokenHash: hash,
-      emailVerificationExpires: new Date(Date.now() + 24 * 60 * 60_000),
-      emailVerificationSentAt: new Date(),
+    const now = new Date();
+    await prisma.$transaction(async (tx) => {
+      await tx.authToken.updateMany({
+        where: { userId: user.id, purpose: "EmailVerification", consumedAt: null },
+        data: { consumedAt: now },
+      });
+      await tx.authToken.create({
+        data: {
+          userId: user.id,
+          purpose: "EmailVerification",
+          tokenHash: hash,
+          expiresAt: new Date(now.getTime() + 24 * 60 * 60_000),
+        },
+      });
+      await tx.user.update({
+        where: { id: user.id },
+        data: { emailVerificationSentAt: now },
+      });
     });
     const url = `${appUrl(request)}/verify-email?token=${encodeURIComponent(token)}`;
     await sendVerificationEmail(user.email, user.firstName, url);

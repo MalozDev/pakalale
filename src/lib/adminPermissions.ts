@@ -80,6 +80,5 @@ export function hasAdminPermission(
   adminRole: AdminSubRole | undefined,
   permission: AdminPermission
 ): boolean {
-  const effective = adminRole || "super_admin";
-  return ROLE_PERMISSIONS[effective]?.includes(permission) ?? false;
+  return adminRole ? ROLE_PERMISSIONS[adminRole]?.includes(permission) ?? false : false;
 }

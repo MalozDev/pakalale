@@ -1,218 +1,117 @@
-import mongoose from "mongoose";
 import { NextRequest, NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
-import { Chat, Message } from "@/models/Message";
-import { getCached, setCache, invalidateCache } from "@/lib/cache";
+import { MessageType, Prisma, SenderRole } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
 import { getSessionUser } from "@/lib/session";
 import { getMessageReplyPreview } from "@/lib/chat";
+import { createNotification } from "@/lib/notifications";
+import { getCached, setCache, invalidateCache } from "@/lib/cache";
 
 export const maxDuration = 30;
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const MESSAGE_TYPES: Record<string, MessageType> = { text: MessageType.Text, image: MessageType.Image, file: MessageType.File, voice: MessageType.Voice, system: MessageType.System };
+const API_ROLES: Record<string, string> = { Customer: "customer", ShopOwner: "shop_owner", Admin: "admin" };
 
-function toStr(val: unknown): string {
-  if (!val) return "";
-  if (typeof val === "string") return val;
-  if (typeof val === "object" && val !== null && "_id" in val) {
-    return String((val as { _id: unknown })._id);
-  }
-  return String(val);
+function invalidateChat(chatId: string, participantIds: string[]) {
+  invalidateCache(`chat:messages:${chatId}`);
+  participantIds.forEach((id) => invalidateCache(`chat:list:${id}`));
+}
+
+async function getParticipantProfiles(ids: string[]) {
+  const users = await prisma.user.findMany({
+    where: { id: { in: ids } },
+    select: { id: true, firstName: true, lastName: true, avatarUrl: true, role: true, phone: true, lastActiveAt: true, shops: { take: 1, select: { id: true, name: true, profileImageUrl: true, contactPhone: true } } },
+  });
+  return new Map(users.map((user) => {
+    const shop = user.role === "ShopOwner" ? user.shops[0] : undefined;
+    return [user.id, {
+      id: user.id,
+      name: shop?.name || `${user.firstName} ${user.lastName}`.trim(),
+      avatar: shop?.profileImageUrl || user.avatarUrl,
+      role: API_ROLES[user.role],
+      phone: shop?.contactPhone || user.phone || "",
+      lastActiveAt: user.lastActiveAt.toISOString(),
+      shopId: shop?.id,
+    }];
+  }));
+}
+
+function messageDto(message: {
+  id: string; chatId: string; senderId: string; senderName: string; senderRole: SenderRole;
+  content: string; type: MessageType; isRead: boolean; reads: Array<{ userId: string }>;
+  replyToMessageId: string | null; replyContent: string | null; replySenderName: string | null; createdAt: Date;
+}) {
+  return {
+    id: message.id,
+    chatId: message.chatId,
+    senderId: message.senderId,
+    senderName: message.senderName,
+    senderRole: API_ROLES[message.senderRole] || "customer",
+    content: message.content,
+    type: message.type.toLowerCase(),
+    isRead: message.isRead,
+    readBy: message.reads.map((read) => read.userId),
+    replyTo: message.replyToMessageId ? { messageId: message.replyToMessageId, content: message.replyContent || "", senderName: message.replySenderName || "" } : undefined,
+    timestamp: message.createdAt,
+  };
 }
 
 export async function GET(request: NextRequest) {
   try {
     const session = await getSessionUser(request);
-    if (!session) {
-      return NextResponse.json({ error: "Authentication required" }, { status: 401 });
-    }
-
-    await connectToDatabase();
+    if (!session) return NextResponse.json({ error: "Authentication required" }, { status: 401 });
     const { searchParams } = new URL(request.url);
-
     const requestedUserId = searchParams.get("userId");
-    const userId = session.id;
+    if (requestedUserId && requestedUserId !== session.id && session.role !== "admin") return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     const chatId = searchParams.get("chatId");
-
-    if (requestedUserId && requestedUserId !== userId && session.role !== "admin") {
-      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-    }
-
     if (chatId) {
-      if (!mongoose.isValidObjectId(chatId)) {
-        return NextResponse.json({ error: "Invalid chatId" }, { status: 400 });
-      }
-      const accessibleChat = await Chat.exists({
-        _id: chatId,
-        participants: userId,
-        isActive: true,
-      });
-      if (!accessibleChat) {
-        return NextResponse.json({ error: "Chat not found" }, { status: 404 });
-      }
-
+      if (!UUID_PATTERN.test(chatId)) return NextResponse.json({ error: "Invalid chatId" }, { status: 400 });
+      const chat = await prisma.chat.findFirst({ where: { id: chatId, isActive: true, participants: { some: { userId: session.id } } }, select: { id: true } });
+      if (!chat) return NextResponse.json({ error: "Chat not found" }, { status: 404 });
       const cacheKey = `chat:messages:${chatId}`;
       const cached = getCached(cacheKey);
       if (cached) return NextResponse.json(cached);
-
-      const messages = await Message.find({ chatId })
-        .sort({ timestamp: 1 })
-        .select("chatId senderId senderName senderRole content type isRead readBy replyTo timestamp")
-        .lean();
-
-      const result = {
-        messages: messages.map((m) => ({
-          id: m._id.toString(),
-          chatId: toStr(m.chatId),
-          senderId: toStr(m.senderId),
-          senderName: m.senderName,
-          senderRole: m.senderRole,
-          content: m.content,
-          type: m.type,
-          isRead: m.isRead,
-          readBy: m.readBy?.map((r) => toStr(r)) || [],
-          replyTo: m.replyTo
-            ? {
-                messageId: toStr(m.replyTo.messageId),
-                content: m.replyTo.content,
-                senderName: m.replyTo.senderName,
-              }
-            : undefined,
-          timestamp: m.timestamp,
-        })),
-      };
-      setCache(cacheKey, result, 10_000); // 10s cache
+      const messages = await prisma.message.findMany({ where: { chatId }, orderBy: { createdAt: "asc" }, include: { reads: { select: { userId: true } } } });
+      const result = { messages: messages.map(messageDto) };
+      setCache(cacheKey, result, 10_000);
       return NextResponse.json(result);
     }
 
-    const listCacheKey = `chat:list:${userId}`;
-    const cachedList = getCached(listCacheKey);
-    if (cachedList) return NextResponse.json(cachedList);
-
-    // Fetch chats — minimal fields
-    const chats = await Chat.find({
-      participants: userId,
-      isActive: true,
-      archivedBy: { $ne: userId },
-    })
-      .sort({ lastMessageTime: -1 })
-      .select("type participants lastMessage lastMessageTime isActive createdAt updatedAt")
-      .limit(100)
-      .lean();
-
-    if (chats.length === 0) {
-      const result = { chats: [], totalUnread: 0 };
-      setCache(listCacheKey, result, 30_000);
-      return NextResponse.json(result);
-    }
-
-    // Collect all IDs we need to look up
-    const allParticipantIds = [...new Set(
-      chats.flatMap((c) => c.participants.map((p) => toStr(p)).filter(Boolean))
-    )];
-    const lastMessageIds = chats
-      .filter((c) => c.lastMessage)
-      .map((c) => toStr(c.lastMessage))
-      .filter(Boolean);
-
-    // Batch fetch all data in parallel — 3 queries total instead of N+1
-    const User = (await import("@/models/User")).default;
-    const ShopModel = (await import("@/models/Shop")).default;
-    const [participants, shops, lastMessages, unreadCounts] = await Promise.all([
-      allParticipantIds.length > 0
-        ? User.find({ _id: { $in: allParticipantIds } })
-            .select("firstName lastName avatar role phone lastActiveAt")
-            .lean()
-        : [],
-      allParticipantIds.length > 0
-        ? ShopModel.find({ ownerId: { $in: allParticipantIds } })
-            .select("ownerId name profileImage contact.phone")
-            .lean()
-        : [],
-      lastMessageIds.length > 0
-        ? Message.find({ _id: { $in: lastMessageIds } })
-            .select("content senderId type isRead readBy timestamp")
-            .lean()
-        : [],
-      // Unread counts — simple group-by instead of full aggregate with $ne
-      Message.aggregate([
-        {
-          $match: {
-            chatId: { $in: chats.map((c) => c._id) },
-            senderId: { $ne: new mongoose.Types.ObjectId(userId) },
-            isRead: false,
-          },
-        },
-        { $group: { _id: "$chatId", count: { $sum: 1 } } },
-        { $project: { count: 1 } },
-      ]),
-    ]);
-
-    // Build lookup maps
-    const userMap = new Map<string, Record<string, unknown>>();
-    participants.forEach((p) => userMap.set(toStr(p._id), p as unknown as Record<string, unknown>));
-    const shopMap = new Map<string, { name: string; profileImage: string; phone: string }>();
-    shops.forEach((s) =>
-      shopMap.set(toStr(s.ownerId), {
-        name: String(s.name || ""),
-        profileImage: String(s.profileImage || ""),
-        phone: String(s.contact?.phone || ""),
-      })
-    );
-    const msgMap = new Map<string, Record<string, unknown>>();
-    lastMessages.forEach((m) => msgMap.set(toStr(m._id), m as unknown as Record<string, unknown>));
-    const unreadMap = new Map<string, number>();
-    unreadCounts.forEach((u) => unreadMap.set(toStr(u._id), u.count));
-    const totalUnread = unreadCounts.reduce((sum, u) => sum + u.count, 0);
-
+    const cacheKey = `chat:list:${session.id}`;
+    const cached = getCached(cacheKey);
+    if (cached) return NextResponse.json(cached);
+    const chats = await prisma.chat.findMany({
+      where: { isActive: true, participants: { some: { userId: session.id } }, archivedBy: { none: { userId: session.id } } },
+      orderBy: { lastMessageAt: "desc" },
+      take: 100,
+      include: {
+        participants: { include: { user: { select: { id: true, firstName: true, lastName: true, avatarUrl: true, role: true, phone: true, lastActiveAt: true, shops: { take: 1, select: { id: true, name: true, profileImageUrl: true, contactPhone: true } } } } } },
+        lastMessage: { include: { reads: { select: { userId: true } } } },
+        messages: { where: { senderId: { not: session.id }, isRead: false }, select: { id: true } },
+      },
+    });
     const result = {
       chats: chats.map((chat) => {
-        const parts = (chat.participants || []).map((pid) => {
-          const uid = toStr(pid);
-          const u = userMap.get(uid);
-          if (!u) return { id: uid, name: "", avatar: undefined, role: undefined, phone: "", lastActiveAt: null };
-          // For shop owners, use shop name/avatar instead of personal name/avatar
-          const shop = u.role === "shop_owner" ? shopMap.get(uid) : null;
-          return {
-            id: uid,
-            name: shop?.name || `${u.firstName} ${u.lastName}`,
-            avatar: shop?.profileImage || u.avatar,
-            role: u.role,
-            phone: shop?.phone || String(u.phone || ""),
-            lastActiveAt: (u.lastActiveAt as Date | undefined)?.toISOString?.() || null,
-          };
+        const participants = chat.participants.map(({ user }) => {
+          const shop = user.role === "ShopOwner" ? user.shops[0] : undefined;
+          return { id: user.id, name: shop?.name || `${user.firstName} ${user.lastName}`.trim(), avatar: shop?.profileImageUrl || user.avatarUrl, role: API_ROLES[user.role], phone: shop?.contactPhone || user.phone || "", lastActiveAt: user.lastActiveAt.toISOString(), ...(shop ? { shopId: shop.id } : {}) };
         });
-        const otherParticipant = parts.find((p) => p.id !== userId) || null;
-
-        let lastMsg = null;
-        if (chat.lastMessage) {
-          const msg = msgMap.get(toStr(chat.lastMessage));
-          if (msg) {
-            lastMsg = {
-              id: toStr(msg._id),
-              content: msg.content,
-              senderId: toStr(msg.senderId),
-              type: msg.type || "text",
-              isRead: msg.isRead,
-              readBy: Array.isArray(msg.readBy) ? msg.readBy.map((r: unknown) => toStr(r)) : [],
-              timestamp: msg.timestamp,
-            };
-          }
-        }
-
+        const last = chat.lastMessage;
         return {
-          id: chat._id.toString(),
+          id: chat.id,
           type: chat.type,
-          participants: parts,
-          otherParticipant,
-          lastMessage: lastMsg,
-          lastMessageTime: chat.lastMessageTime,
-          unreadCount: unreadMap.get(toStr(chat._id)) || 0,
+          participants,
+          otherParticipant: participants.find((participant) => participant.id !== session.id) || null,
+          lastMessage: last ? { id: last.id, content: last.content, senderId: last.senderId, type: last.type.toLowerCase(), isRead: last.isRead, readBy: last.reads.map((read) => read.userId), timestamp: last.createdAt } : null,
+          lastMessageTime: chat.lastMessageAt,
+          unreadCount: chat.messages.length,
           isActive: chat.isActive,
           createdAt: chat.createdAt,
           updatedAt: chat.updatedAt,
         };
       }),
-      totalUnread,
+      totalUnread: chats.reduce((sum, chat) => sum + chat.messages.length, 0),
     };
-    setCache(listCacheKey, result, 30_000); // 30s cache
+    setCache(cacheKey, result, 30_000);
     return NextResponse.json(result);
   } catch (error) {
     console.error("Chat GET error:", error);
@@ -223,234 +122,71 @@ export async function GET(request: NextRequest) {
 export async function POST(request: NextRequest) {
   try {
     const session = await getSessionUser(request);
-    if (!session) {
-      return NextResponse.json({ error: "Authentication required" }, { status: 401 });
-    }
-
-    await connectToDatabase();
+    if (!session) return NextResponse.json({ error: "Authentication required" }, { status: 401 });
     const body = await request.json();
-
     if (body.chatId) {
-      if (!mongoose.isValidObjectId(body.chatId)) {
-        return NextResponse.json({ error: "Invalid chatId" }, { status: 400 });
-      }
-      if (body.senderId && body.senderId !== session.id) {
-        return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-      }
-      if (session.role === "admin") {
-        return NextResponse.json({ error: "This account cannot send chat messages" }, { status: 403 });
-      }
-      if (typeof body.content !== "string" || !body.content.trim()) {
-        return NextResponse.json({ error: "Message content is required" }, { status: 400 });
-      }
-
-      const chat = await Chat.findOne({
-        _id: body.chatId,
-        participants: session.id,
-        isActive: true,
-      }).select("participants");
-      if (!chat) {
-        return NextResponse.json({ error: "Chat not found" }, { status: 404 });
-      }
-
-      const messageType = body.type || "text";
-      if (!["text", "image", "file", "voice"].includes(messageType)) {
-        return NextResponse.json({ error: "Invalid message type" }, { status: 400 });
-      }
-
-      const User = (await import("@/models/User")).default;
-      const sender = await User.findById(session.id).select("firstName lastName role").lean();
-      if (!sender || sender.role !== session.role) {
-        return NextResponse.json({ error: "Account not found" }, { status: 404 });
-      }
-
-      let replyTo: { messageId: mongoose.Types.ObjectId; content: string; senderName: string } | undefined;
+      const chatId = body.chatId;
+      if (typeof chatId !== "string" || !UUID_PATTERN.test(chatId)) return NextResponse.json({ error: "Invalid chatId" }, { status: 400 });
+      if (body.senderId && body.senderId !== session.id) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+      if (session.role === "admin") return NextResponse.json({ error: "This account cannot send chat messages" }, { status: 403 });
+      if (typeof body.content !== "string" || !body.content.trim()) return NextResponse.json({ error: "Message content is required" }, { status: 400 });
+      const chat = await prisma.chat.findFirst({ where: { id: chatId, participants: { some: { userId: session.id } }, isActive: true }, include: { participants: { select: { userId: true } } } });
+      if (!chat) return NextResponse.json({ error: "Chat not found" }, { status: 404 });
+      const messageType = typeof body.type === "string" ? MESSAGE_TYPES[body.type] : MessageType.Text;
+      if (!messageType || messageType === MessageType.System) return NextResponse.json({ error: "Invalid message type" }, { status: 400 });
+      const sender = await prisma.user.findUnique({ where: { id: session.id }, select: { firstName: true, lastName: true, role: true } });
+      if (!sender || API_ROLES[sender.role] !== session.role) return NextResponse.json({ error: "Account not found" }, { status: 404 });
+      let reply: { id: string; content: string; senderName: string; type: MessageType } | null = null;
       if (body.replyTo) {
-        const replyMessageId = body.replyTo.messageId;
-        if (!mongoose.isValidObjectId(replyMessageId)) {
-          return NextResponse.json({ error: "Invalid reply message" }, { status: 400 });
-        }
-        const repliedMessage = await Message.findOne({
-          _id: replyMessageId,
-          chatId: chat._id,
-        }).select("content senderName type").lean();
-        if (!repliedMessage) {
-          return NextResponse.json({ error: "Reply message not found" }, { status: 404 });
-        }
-        replyTo = {
-          messageId: repliedMessage._id,
-          content: getMessageReplyPreview(repliedMessage.content, repliedMessage.type),
-          senderName: repliedMessage.senderName,
-        };
+        const replyId = body.replyTo.messageId;
+        if (typeof replyId !== "string" || !UUID_PATTERN.test(replyId)) return NextResponse.json({ error: "Invalid reply message" }, { status: 400 });
+        reply = await prisma.message.findFirst({ where: { id: replyId, chatId }, select: { id: true, content: true, senderName: true, type: true } });
+        if (!reply) return NextResponse.json({ error: "Reply message not found" }, { status: 404 });
       }
-
-      const messageData: Record<string, unknown> = {
-        chatId: chat._id,
-        senderId: session.id,
-        senderName: `${sender.firstName} ${sender.lastName}`.trim(),
-        senderRole: session.role,
-        content: body.content.trim(),
-        type: messageType,
-        timestamp: new Date(),
-        isRead: false,
-        readBy: [],
-      };
-      if (replyTo) messageData.replyTo = replyTo;
-      const message = await Message.create(messageData);
-
-      await Chat.findByIdAndUpdate(chat._id, {
-        lastMessage: message._id,
-        lastMessageTime: message.timestamp,
-        archivedBy: [],
+      const senderName = `${sender.firstName} ${sender.lastName}`.trim();
+      const created = await prisma.$transaction(async (tx) => {
+        const message = await tx.message.create({ data: {
+          chatId,
+          senderId: session.id,
+          senderRole: sender.role === "ShopOwner" ? "ShopOwner" : "Customer",
+          senderName,
+          content: body.content.trim(),
+          type: messageType,
+          replyToMessageId: reply?.id,
+          replyContent: reply ? getMessageReplyPreview(reply.content, reply.type.toLowerCase()) : undefined,
+          replySenderName: reply?.senderName,
+        }, include: { reads: { select: { userId: true } } } });
+        await tx.chat.update({ where: { id: chatId }, data: { lastMessageId: message.id, lastMessageAt: message.createdAt, archivedBy: { deleteMany: {} } } });
+        return message;
       });
-
-      chat.participants.forEach((p) => invalidateCache(`chat:list:${toStr(p)}`));
-      invalidateCache(`chat:messages:${body.chatId}`);
-
-      const { createNotification } = await import("@/lib/notifications");
-      const recipientIds = chat.participants
-        .map((p) => toStr(p))
-        .filter((p) => p !== session.id);
-      const recipientUsers = await User.find({ _id: { $in: recipientIds } })
-        .select("role")
-        .lean();
-      const recipientRoles = new Map(
-        recipientUsers.map((recipient) => [toStr(recipient._id), recipient.role])
-      );
-
-      for (const recipientId of recipientIds) {
-        await createNotification({
-          userId: recipientId,
-          type: "message",
-          title: `New message from ${message.senderName}`,
-          message: message.content.length > 100 ? message.content.slice(0, 100) + "..." : message.content,
-          actionUrl: `/${recipientRoles.get(recipientId) === "shop_owner" ? "shop" : "customer"}/chat?chatId=${body.chatId}`,
-        });
-      }
-
-      return NextResponse.json(
-        {
-          message: {
-            id: message._id.toString(),
-            chatId: toStr(message.chatId),
-            senderId: toStr(message.senderId),
-            senderName: message.senderName,
-            senderRole: message.senderRole,
-            content: message.content,
-            type: message.type,
-            isRead: message.isRead,
-            readBy: message.readBy.map((reader) => toStr(reader)),
-            replyTo: message.replyTo
-              ? {
-                  messageId: toStr(message.replyTo.messageId),
-                  content: message.replyTo.content,
-                  senderName: message.replyTo.senderName,
-                }
-              : undefined,
-            timestamp: message.timestamp,
-          },
-        },
-        { status: 201 }
-      );
+      const participants = chat.participants.map((participant) => participant.userId);
+      invalidateChat(chatId, participants);
+      const recipientIds = participants.filter((participantId) => participantId !== session.id);
+      const recipients = await prisma.user.findMany({ where: { id: { in: recipientIds } }, select: { id: true, role: true } });
+      const roles = new Map(recipients.map((recipient) => [recipient.id, recipient.role]));
+      await Promise.all(recipientIds.map((recipientId) => createNotification({ userId: recipientId, type: "message", title: `New message from ${senderName}`, message: created.content.length > 100 ? `${created.content.slice(0, 100)}...` : created.content, actionUrl: `/${roles.get(recipientId) === "ShopOwner" ? "shop" : "customer"}/chat?chatId=${chatId}` })));
+      return NextResponse.json({ message: messageDto(created) }, { status: 201 });
     }
 
-    // ── Validate participants ──
-    if (
-      !Array.isArray(body.participants) ||
-      body.participants.length !== 2 ||
-      body.participants.some((id: unknown) => typeof id !== "string" || !mongoose.isValidObjectId(id)) ||
-      new Set(body.participants).size !== 2
-    ) {
-      return NextResponse.json({ error: "Exactly 2 valid participants are required" }, { status: 400 });
+    const requestedParticipants: unknown[] = Array.isArray(body.participants) ? body.participants : [];
+    if (requestedParticipants.length !== 2 || !requestedParticipants.every((id) => typeof id === "string" && UUID_PATTERN.test(id)) || new Set(requestedParticipants).size !== 2) return NextResponse.json({ error: "Exactly 2 valid participants are required" }, { status: 400 });
+    const participantIds = requestedParticipants as string[];
+    if (!participantIds.includes(session.id)) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    const users = await prisma.user.findMany({ where: { id: { in: participantIds } }, select: { id: true, role: true } });
+    if (users.length !== 2) return NextResponse.json({ error: "One or more users not found" }, { status: 400 });
+    if (users[0].role === users[1].role && users[0].role !== "Customer") return NextResponse.json({ error: "Cannot create chat between same account types" }, { status: 400 });
+    const candidates = await prisma.chat.findMany({ where: { isActive: true, participants: { every: { userId: { in: participantIds } } }, AND: participantIds.map((userId) => ({ participants: { some: { userId } } })) }, include: { participants: true }, orderBy: { lastMessageAt: "desc" }, take: 10 });
+    const existing = candidates.find((candidate) => candidate.participants.length === 2);
+    if (existing) {
+      await prisma.chatArchive.deleteMany({ where: { chatId: existing.id, userId: session.id } });
+      invalidateChat(existing.id, participantIds);
+      return NextResponse.json({ chat: { id: existing.id, type: existing.type, participants: participantIds, isActive: existing.isActive, createdAt: existing.createdAt, updatedAt: existing.updatedAt } });
     }
-
-    if (!body.participants.includes(session.id)) {
-      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-    }
-
-    // Prevent shop-to-shop and customer-to-customer chats
-    const User = (await import("@/models/User")).default;
-    const participantUsers = await User.find({ _id: { $in: body.participants } })
-      .select("role")
-      .lean();
-
-    if (participantUsers.length !== body.participants.length) {
-      return NextResponse.json({ error: "One or more users not found" }, { status: 400 });
-    }
-
-    const roles = participantUsers.map((u) => u.role);
-    const allSameRole = roles.every((r) => r === roles[0]);
-    if (allSameRole && roles[0] !== "admin" && roles[0] !== "customer") {
-      return NextResponse.json({ error: "Cannot create chat between same account types" }, { status: 400 });
-    }
-
-    // One conversation per pair, so repeat contact never adds duplicate entries.
-    const existingChat = await Chat.findOne({
-      participants: { $all: body.participants, $size: 2 },
-      isActive: true,
-    })
-      .sort({ lastMessageTime: -1 })
-      .lean();
-
-    if (existingChat) {
-      const chat = existingChat;
-      if (chat.archivedBy?.some((participant) => toStr(participant) === session.id)) {
-        await Chat.findByIdAndUpdate(chat._id, { $pull: { archivedBy: session.id } });
-        invalidateCache(`chat:list:${session.id}`);
-      }
-
-      return NextResponse.json({
-        chat: {
-          id: chat._id.toString(),
-          type: chat.type,
-          participants: chat.participants.map((p) => toStr(p)),
-          isActive: chat.isActive,
-          createdAt: chat.createdAt,
-          updatedAt: chat.updatedAt,
-        },
-      });
-    }
-
-    const chat = await Chat.create({
-      type: "general",
-      participants: body.participants,
-      lastMessageTime: new Date(),
-      isActive: true,
-    });
-
-    // Invalidate caches for all participants
-    body.participants.forEach((p: string) => invalidateCache(`chat:list:${p}`));
-
-    // Notify the other participant about the new chat
-    const { createNotification } = await import("@/lib/notifications");
-    const newChatId = chat._id.toString();
-    const recipientIds = chat.participants.map((p) => toStr(p)).filter((p) => p !== session.id);
-    const roleById = new Map(
-      participantUsers.map((participant) => [toStr(participant._id), participant.role])
-    );
-    for (const recipientId of recipientIds) {
-      await createNotification({
-        userId: recipientId,
-        type: "message",
-        title: "New conversation",
-        message: "Someone wants to chat with you.",
-        actionUrl: `/${roleById.get(recipientId) === "shop_owner" ? "shop" : "customer"}/chat?chatId=${newChatId}`,
-      });
-    }
-
-    return NextResponse.json(
-      {
-        chat: {
-          id: chat._id.toString(),
-          type: chat.type,
-          participants: chat.participants.map((p) => toStr(p)),
-          isActive: chat.isActive,
-          createdAt: chat.createdAt,
-          updatedAt: chat.updatedAt,
-        },
-      },
-      { status: 201 }
-    );
+    const chat = await prisma.chat.create({ data: { type: "general", participants: { create: participantIds.map((userId) => ({ userId })) } }, include: { participants: true } });
+    participantIds.forEach((id) => invalidateCache(`chat:list:${id}`));
+    const recipients = users.filter((user) => user.id !== session.id);
+    await Promise.all(recipients.map((recipient) => createNotification({ userId: recipient.id, type: "message", title: "New conversation", message: "Someone wants to chat with you.", actionUrl: `/${recipient.role === "ShopOwner" ? "shop" : "customer"}/chat?chatId=${chat.id}` })));
+    return NextResponse.json({ chat: { id: chat.id, type: chat.type, participants: participantIds, isActive: chat.isActive, createdAt: chat.createdAt, updatedAt: chat.updatedAt } }, { status: 201 });
   } catch (error) {
     console.error("Chat POST error:", error);
     return NextResponse.json({ error: "Failed to create chat/message" }, { status: 500 });
@@ -460,107 +196,52 @@ export async function POST(request: NextRequest) {
 export async function PUT(request: NextRequest) {
   try {
     const session = await getSessionUser(request);
-    if (!session) {
-      return NextResponse.json({ error: "Authentication required" }, { status: 401 });
-    }
-
-    await connectToDatabase();
+    if (!session) return NextResponse.json({ error: "Authentication required" }, { status: 401 });
     const body = await request.json();
     const { action, messageId, chatId, senderId, content } = body;
-
-    if (action === "markRead" && chatId) {
-      if (!mongoose.isValidObjectId(chatId)) {
-        return NextResponse.json({ error: "Invalid chatId" }, { status: 400 });
-      }
-      if (senderId && senderId !== session.id) {
-        return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-      }
-      const chat = await Chat.exists({
-        _id: chatId,
-        participants: session.id,
-        isActive: true,
-      });
-      if (!chat) {
-        return NextResponse.json({ error: "Chat not found" }, { status: 404 });
-      }
-      await Message.updateMany(
-        { chatId, senderId: { $ne: session.id }, isRead: false },
-        { $set: { isRead: true }, $addToSet: { readBy: session.id } }
-      );
-      invalidateCache(`chat:messages:${chatId}`);
-      invalidateCache(`chat:list:${session.id}`);
-      return NextResponse.json({ success: true });
-    }
-
-    if (action === "edit" && messageId) {
-      if (!mongoose.isValidObjectId(messageId)) {
-        return NextResponse.json({ error: "Invalid messageId" }, { status: 400 });
-      }
-      if (typeof content !== "string" || !content.trim()) {
-        return NextResponse.json({ error: "Message content is required" }, { status: 400 });
-      }
-      const msg = await Message.findOne({ _id: messageId, senderId: session.id });
-      if (!msg) return NextResponse.json({ error: "Message not found" }, { status: 404 });
-      msg.content = content.trim();
-      await msg.save();
-      invalidateCache(`chat:messages:${msg.chatId}`);
-      const chat = await Chat.findById(msg.chatId).select("participants").lean();
-      chat?.participants.forEach((participant) => invalidateCache(`chat:list:${toStr(participant)}`));
-      return NextResponse.json({ message: { id: msg._id.toString(), content: msg.content } });
-    }
-
-    if (action === "delete" && messageId) {
-      if (!mongoose.isValidObjectId(messageId)) {
-        return NextResponse.json({ error: "Invalid messageId" }, { status: 400 });
-      }
-      const msg = await Message.findOne({ _id: messageId, senderId: session.id });
-      if (!msg) return NextResponse.json({ error: "Message not found" }, { status: 404 });
-      const chat = await Chat.findById(msg.chatId).select("participants lastMessage createdAt").lean();
-      if (!chat || !chat.participants.some((participant) => toStr(participant) === session.id)) {
-        return NextResponse.json({ error: "Chat not found" }, { status: 404 });
-      }
-      await Message.findByIdAndDelete(msg._id);
-      if (toStr(chat.lastMessage) === msg._id.toString()) {
-        const [latestMessage] = await Message.find({ chatId: msg.chatId })
-          .sort({ timestamp: -1, _id: -1 })
-          .limit(1)
-          .select("_id timestamp")
-          .lean();
-        if (latestMessage) {
-          await Chat.findByIdAndUpdate(msg.chatId, {
-            lastMessage: latestMessage._id,
-            lastMessageTime: latestMessage.timestamp,
-          });
-        } else {
-          await Chat.findByIdAndUpdate(msg.chatId, {
-            $unset: { lastMessage: 1 },
-            $set: { lastMessageTime: chat.createdAt },
-          });
-        }
-      }
-      invalidateCache(`chat:messages:${msg.chatId}`);
-      chat.participants.forEach((participant) => invalidateCache(`chat:list:${toStr(participant)}`));
-      return NextResponse.json({ success: true });
-    }
-
-    if (action === "archive" && body.chatId) {
-      if (!mongoose.isValidObjectId(body.chatId)) {
-        return NextResponse.json({ error: "Invalid chatId" }, { status: 400 });
-      }
-      if (body.userId && body.userId !== session.id) {
-        return NextResponse.json({ error: "Forbidden" }, { status: 403 });
-      }
-      const chat = await Chat.findOne({
-        _id: body.chatId,
-        participants: session.id,
-        isActive: true,
-      }).select("participants");
+    if (action === "markRead" && typeof chatId === "string") {
+      if (!UUID_PATTERN.test(chatId)) return NextResponse.json({ error: "Invalid chatId" }, { status: 400 });
+      if (senderId && senderId !== session.id) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+      const chat = await prisma.chat.findFirst({ where: { id: chatId, participants: { some: { userId: session.id } }, isActive: true }, select: { id: true } });
       if (!chat) return NextResponse.json({ error: "Chat not found" }, { status: 404 });
-      await Chat.findByIdAndUpdate(body.chatId, { $addToSet: { archivedBy: session.id } });
+      const unread = await prisma.message.findMany({ where: { chatId, senderId: { not: session.id }, isRead: false }, select: { id: true } });
+      await prisma.$transaction(async (tx) => {
+        if (unread.length) await tx.message.updateMany({ where: { id: { in: unread.map((message) => message.id) } }, data: { isRead: true } });
+        if (unread.length) await tx.messageRead.createMany({ data: unread.map((message) => ({ messageId: message.id, userId: session.id })), skipDuplicates: true });
+      });
+      invalidateChat(chatId, [session.id]);
+      return NextResponse.json({ success: true });
+    }
+    if ((action === "edit" || action === "delete") && typeof messageId === "string") {
+      if (!UUID_PATTERN.test(messageId)) return NextResponse.json({ error: "Invalid messageId" }, { status: 400 });
+      const message = await prisma.message.findFirst({ where: { id: messageId, senderId: session.id }, include: { chat: { include: { participants: true } } } });
+      if (!message) return NextResponse.json({ error: "Message not found" }, { status: 404 });
+      if (!message.chat.participants.some((participant) => participant.userId === session.id)) return NextResponse.json({ error: "Chat not found" }, { status: 404 });
+      if (action === "edit") {
+        if (typeof content !== "string" || !content.trim()) return NextResponse.json({ error: "Message content is required" }, { status: 400 });
+        const updated = await prisma.message.update({ where: { id: messageId }, data: { content: content.trim() } });
+        invalidateChat(message.chatId, message.chat.participants.map((participant) => participant.userId));
+        return NextResponse.json({ message: { id: updated.id, content: updated.content } });
+      }
+      await prisma.$transaction(async (tx) => {
+        if (message.chat.lastMessageId === message.id) {
+          const previous = await tx.message.findFirst({ where: { chatId: message.chatId, id: { not: message.id } }, orderBy: { createdAt: "desc" }, select: { id: true, createdAt: true } });
+          await tx.chat.update({ where: { id: message.chatId }, data: { lastMessageId: previous?.id || null, lastMessageAt: previous?.createdAt || message.chat.createdAt } });
+        }
+        await tx.message.delete({ where: { id: message.id } });
+      });
+      invalidateChat(message.chatId, message.chat.participants.map((participant) => participant.userId));
+      return NextResponse.json({ success: true });
+    }
+    if (action === "archive" && typeof chatId === "string") {
+      if (!UUID_PATTERN.test(chatId)) return NextResponse.json({ error: "Invalid chatId" }, { status: 400 });
+      if (body.userId && body.userId !== session.id) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+      const chat = await prisma.chat.findFirst({ where: { id: chatId, participants: { some: { userId: session.id } }, isActive: true }, select: { id: true } });
+      if (!chat) return NextResponse.json({ error: "Chat not found" }, { status: 404 });
+      await prisma.chatArchive.upsert({ where: { chatId_userId: { chatId, userId: session.id } }, create: { chatId, userId: session.id }, update: {} });
       invalidateCache(`chat:list:${session.id}`);
       return NextResponse.json({ success: true });
     }
-
     return NextResponse.json({ error: "Invalid action" }, { status: 400 });
   } catch (error) {
     console.error("Chat PUT error:", error);

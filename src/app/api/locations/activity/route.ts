@@ -1,24 +1,27 @@
 import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
+import { LocationActivityType as DbActivityType, LocationPresenceType as DbPresenceType } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
 import { getSessionUser } from "@/lib/session";
-import { Location } from "@/models/FeedPost";
-import LocationActivity, {
-  type LocationActivityType,
-  type LocationPresenceType,
-} from "@/models/LocationActivity";
-import { haversineKm } from "@/lib/locationLaunch";
+import { haversineKm } from "@/lib/geo";
 
-const VALID_ACTIVITIES: LocationActivityType[] = [
-  "location_visit",
-  "product_view",
-  "shop_view",
-  "search",
-  "favorite_add",
-  "cart_add",
-  "checkout_start",
-  "order_completed",
-];
+const ACTIVITY_TYPES: Record<string, DbActivityType> = {
+  location_visit: DbActivityType.LocationVisit,
+  product_view: DbActivityType.ProductView,
+  shop_view: DbActivityType.ShopView,
+  search: DbActivityType.Search,
+  favorite_add: DbActivityType.FavoriteAdd,
+  cart_add: DbActivityType.CartAdd,
+  checkout_start: DbActivityType.CheckoutStart,
+  order_completed: DbActivityType.OrderCompleted,
+};
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function boundaryRadiusKm(value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return 5;
+  const radius = (value as Record<string, unknown>).radiusKm;
+  return typeof radius === "number" && Number.isFinite(radius) && radius > 0 ? radius : 5;
+}
 
 /**
  * Privacy-conscious location activity recorder.
@@ -28,42 +31,43 @@ const VALID_ACTIVITIES: LocationActivityType[] = [
  */
 export async function POST(request: NextRequest) {
   try {
-    await connectToDatabase();
     const session = await getSessionUser(request);
     const body = await request.json();
 
     const rawSlug = typeof body.locationSlug === "string" ? body.locationSlug.trim().toLowerCase() : "";
-    const activityType = body.activityType as LocationActivityType;
-    if (!rawSlug || !VALID_ACTIVITIES.includes(activityType)) {
+    const activityType = typeof body.activityType === "string" ? ACTIVITY_TYPES[body.activityType] : undefined;
+    if (!rawSlug || !activityType) {
       return NextResponse.json({ error: "Valid locationSlug and activityType are required" }, { status: 400 });
     }
 
-    const location = await Location.findOne({
-      $or: [{ slug: rawSlug }, ...(rawSlug.match(/^[a-f\d]{24}$/i) ? [{ _id: rawSlug }] : [])],
-    })
-      .select("_id slug coordinates boundaries")
-      .lean();
+    const location = await prisma.location.findFirst({
+      where: {
+        OR: [{ slug: rawSlug }, ...(UUID_PATTERN.test(rawSlug) ? [{ id: rawSlug }] : [])],
+      },
+      select: { id: true, slug: true, latitude: true, longitude: true, boundaries: true },
+    });
 
     const canonicalSlug = location?.slug || rawSlug;
 
-    let presenceType: LocationPresenceType =
-      body.presenceType === "selected_marketplace" ? "selected_marketplace" : "browsing_context";
+    let presenceType: DbPresenceType = body.presenceType === "selected_marketplace"
+      ? DbPresenceType.SelectedMarketplace
+      : DbPresenceType.BrowsingContext;
 
     const coords = body.coordinates;
     if (
       coords &&
       typeof coords.lat === "number" &&
       typeof coords.lng === "number" &&
-      location?.coordinates?.lat !== undefined &&
-      location?.coordinates?.lng !== undefined
+      location?.latitude !== null && location?.latitude !== undefined &&
+      location?.longitude !== null && location?.longitude !== undefined
     ) {
-      const radiusKm = location.boundaries?.radiusKm || 5;
+      const radiusKm = boundaryRadiusKm(location.boundaries);
       const dist = haversineKm(
         { lat: coords.lat, lng: coords.lng },
-        { lat: location.coordinates.lat, lng: location.coordinates.lng }
+        { lat: location.latitude, lng: location.longitude }
       );
       if (dist <= radiusKm) {
-        presenceType = "physical_permitted";
+        presenceType = DbPresenceType.PhysicalPermitted;
       }
     }
 
@@ -74,18 +78,19 @@ export async function POST(request: NextRequest) {
       ? `u:${session.id}`
       : `v:${crypto.createHash("sha256").update(anonSeed).digest("hex").slice(0, 16)}`;
 
-    await LocationActivity.create({
-      locationSlug: canonicalSlug,
-      locationId: location?._id,
-      userId: session?.id,
-      visitorKey,
-      presenceType,
-      activityType,
-      targetId: typeof body.targetId === "string" ? body.targetId : undefined,
-      category: typeof body.category === "string" ? body.category : undefined,
-      searchQuery: typeof body.searchQuery === "string" ? body.searchQuery.slice(0, 120) : undefined,
-      amount: typeof body.amount === "number" && Number.isFinite(body.amount) ? body.amount : undefined,
-      timestamp: new Date(),
+    await prisma.locationActivity.create({
+      data: {
+        locationSlug: canonicalSlug,
+        locationId: location?.id,
+        userId: session?.id,
+        visitorKey,
+        presenceType,
+        activityType,
+        targetId: typeof body.targetId === "string" ? body.targetId : undefined,
+        category: typeof body.category === "string" ? body.category : undefined,
+        searchQuery: typeof body.searchQuery === "string" ? body.searchQuery.slice(0, 120) : undefined,
+        amount: typeof body.amount === "number" && Number.isFinite(body.amount) ? body.amount : undefined,
+      },
     });
 
     return NextResponse.json({ success: true, presenceType });

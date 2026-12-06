@@ -1,14 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
-import mongoose from "mongoose";
-import { connectToDatabase } from "@/lib/mongodb";
+import { prisma } from "@/lib/prisma";
 import { createNotification } from "@/lib/notifications";
 import { emitOrderStatusChanged } from "@/lib/orderRealtime";
 import { getSessionUser } from "@/lib/session";
-import { bookingUpdateFields, bookOrderCourier } from "@/lib/delivery/booking";
+import { bookOrderCourier } from "@/lib/delivery/booking";
 import { normalizeOrderStatus } from "@/lib/orderStatus";
-import Order from "@/models/Order";
-import Shop from "@/models/Shop";
-import User from "@/models/User";
+import { DELIVERY_INTEGRATION_ENABLED } from "@/lib/delivery/config";
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 /**
  * Books (or retries booking) the courier for an approved delivery order. The
@@ -16,100 +15,132 @@ import User from "@/models/User";
  * the shop's "Retry courier booking" button when Yango was unreachable.
  */
 export async function POST(request: NextRequest) {
+  if (!DELIVERY_INTEGRATION_ENABLED) {
+    return NextResponse.json(
+      { error: "Delivery booking is unavailable until the delivery integration is configured", code: "DELIVERY_NOT_CONFIGURED" },
+      { status: 503 }
+    );
+  }
+
   try {
     const session = await getSessionUser(request);
     if (!session) return NextResponse.json({ error: "Please sign in" }, { status: 401 });
 
     const body = await request.json().catch(() => ({}));
     const orderId = body.orderId;
-    if (!mongoose.isValidObjectId(orderId)) {
+    if (typeof orderId !== "string" || !UUID_PATTERN.test(orderId)) {
       return NextResponse.json({ error: "Invalid order" }, { status: 400 });
     }
 
-    await connectToDatabase();
-    const order = await Order.findById(orderId)
-      .select(
-        "shopId customerId status deliveryMethod deliveryAddress customerPhone notes delivery deliveryAgent.trackingToken"
-      )
-      .lean();
+    const order = await prisma.order.findUnique({
+      where: { id: orderId },
+      include: {
+        shop: { select: { id: true, name: true, ownerId: true, contactPhone: true } },
+        customer: { select: { id: true, firstName: true, lastName: true } },
+        delivery: true,
+      },
+    });
     if (!order) return NextResponse.json({ error: "Order not found" }, { status: 404 });
 
-    const shop = await Shop.findById(order.shopId).select("name ownerId contact coordinates").lean();
-    if (!shop) return NextResponse.json({ error: "Shop not found" }, { status: 404 });
-    if (session.role !== "admin" && shop.ownerId.toString() !== session.id) {
+    const shop = order.shop;
+    if (session.role !== "admin" && shop.ownerId !== session.id) {
       return NextResponse.json({ error: "You cannot book this delivery" }, { status: 403 });
     }
-    if (order.deliveryMethod === "pickup") {
+    if (order.deliveryMethod === "Pickup") {
       return NextResponse.json({ error: "Pickup orders do not need a courier" }, { status: 400 });
     }
-    if (normalizeOrderStatus(order.status) !== "approved") {
+    if (order.status !== "Approved") {
       return NextResponse.json({ error: "Confirm the order before booking a courier" }, { status: 409 });
     }
     if (order.delivery?.externalId) {
       return NextResponse.json({ error: "A courier is already booked for this order" }, { status: 409 });
     }
 
-    const customer = await User.findById(order.customerId).select("firstName lastName").lean();
     const customerName =
-      [customer?.firstName, customer?.lastName].filter(Boolean).join(" ") || "Customer";
+      [order.customer.firstName, order.customer.lastName].filter(Boolean).join(" ") || "Customer";
 
     let booked;
     try {
       booked = await bookOrderCourier({
-        id: order._id.toString(),
-        provider: order.deliveryMethod === "indrive" ? "indrive" : "yango",
+        id: order.id,
+        provider: order.deliveryMethod === "Indrive" ? "indrive" : "yango",
         shopName: shop.name,
-        shopPhone: shop.contact?.phone,
+        shopPhone: shop.contactPhone,
         customerName,
         customerPhone: order.customerPhone || "",
-        deliveryAddress: order.deliveryAddress,
-        note: order.notes,
-        pickup: order.delivery?.pickup,
-        dropoff: order.delivery?.dropoff,
-        distanceKm: order.delivery?.distanceKm,
-        trackingToken: order.deliveryAgent?.trackingToken,
+        deliveryAddress: order.deliveryAddress || undefined,
+        note: order.notes || undefined,
+        pickup: order.delivery?.pickupLat === null || order.delivery?.pickupLng === null || !order.delivery
+          ? undefined
+          : { lat: Number(order.delivery.pickupLat), lng: Number(order.delivery.pickupLng) },
+        dropoff: order.delivery?.dropoffLat === null || order.delivery?.dropoffLng === null || !order.delivery
+          ? undefined
+          : { lat: Number(order.delivery.dropoffLat), lng: Number(order.delivery.dropoffLng) },
+        distanceKm: order.delivery?.distanceKm === null || !order.delivery ? undefined : Number(order.delivery.distanceKm),
+        trackingToken: order.deliveryAgentTrackingToken || undefined,
       });
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : "The courier could not be booked";
-      await Order.updateOne({ _id: order._id }, { $set: { "delivery.error": message.slice(0, 300) } });
+      if (order.delivery) await prisma.orderDelivery.update({ where: { orderId }, data: { errorMessage: message.slice(0, 300), stage: "failed" } });
       return NextResponse.json({ error: message }, { status: 502 });
     }
 
-    const updated = await Order.findByIdAndUpdate(
-      order._id,
-      {
-        $set: bookingUpdateFields(booked.booking, booked.trackingToken),
-        $unset: { "delivery.error": "" },
-      },
-      { new: true }
-    ).lean();
-
-    if (updated) {
-      emitOrderStatusChanged({
-        orderId: updated._id.toString(),
-        customerId: order.customerId.toString(),
-        shopOwnerId: shop.ownerId.toString(),
-        status: normalizeOrderStatus(updated.status),
-        previousStatus: normalizeOrderStatus(order.status),
-        deliveryMethod: updated.deliveryMethod,
-        actorId: session.id,
+    const updated = await prisma.$transaction(async (tx) => {
+      const moved = await tx.order.updateMany({
+        where: { id: order.id, status: "Approved" },
+        data: {
+          status: "AgentAssigned",
+          deliveryAgentTrackingToken: booked.trackingToken,
+          deliveryAgentName: booked.booking.agent.name,
+          deliveryAgentPhone: booked.booking.agent.phone,
+          deliveryAgentVehicle: booked.booking.agent.vehicle,
+          deliveryAgentPlate: booked.booking.agent.plate,
+        },
       });
-    }
+      if (!moved.count || !order.delivery) return false;
+      await tx.orderDelivery.update({
+        where: { orderId: order.id },
+        data: {
+          provider: booked.booking.provider === "indrive" ? "Indrive" : "Yango",
+          externalId: booked.booking.externalId,
+          stage: booked.booking.stage,
+          trackingUrl: booked.booking.trackingUrl,
+          etaMinutes: booked.booking.etaMinutes,
+          bookedAt: new Date(),
+          isMock: booked.booking.mock,
+          pickupLat: booked.booking.pickup.lat,
+          pickupLng: booked.booking.pickup.lng,
+          dropoffLat: booked.booking.dropoff.lat,
+          dropoffLng: booked.booking.dropoff.lng,
+          errorMessage: null,
+        },
+      });
+      return true;
+    });
+    if (!updated) return NextResponse.json({ error: "This order changed while booking the courier" }, { status: 409 });
 
-    const orderRef = `#${order._id.toString().slice(-6).toUpperCase()}`;
+    emitOrderStatusChanged({
+      orderId: order.id,
+      customerId: order.customerId,
+      shopOwnerId: shop.ownerId,
+      status: normalizeOrderStatus("AgentAssigned"),
+      previousStatus: normalizeOrderStatus(order.status),
+      deliveryMethod: order.deliveryMethod.toLowerCase(),
+      actorId: session.id,
+    });
+
+    const orderRef = `#${order.id.slice(-6).toUpperCase()}`;
     await createNotification({
-      userId: order.customerId.toString(),
+      userId: order.customerId,
       type: "order",
       title: `Courier assigned ${orderRef}`,
       message: `${booked.booking.agent.name} is heading to ${shop.name} to collect your order. Open the order to follow the courier.`,
       actionUrl: "/customer/orders",
-      relatedId: order._id.toString(),
+      relatedId: order.id,
     }).catch((error) => console.error("Courier notification failed:", error));
 
     return NextResponse.json({
-      order: updated
-        ? { ...updated, id: updated._id.toString(), status: normalizeOrderStatus(updated.status) }
-        : null,
+      order: { id: order.id, status: "agent_assigned" },
       courier: {
         name: booked.booking.agent.name,
         phone: booked.booking.agent.phone,

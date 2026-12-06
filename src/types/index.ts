@@ -10,6 +10,10 @@ export interface User {
   status?: "active" | "suspended";
   isVerified: boolean;
   location?: string;
+  latitude?: number | null;
+  longitude?: number | null;
+  province?: string;
+  cluster?: string;
   phone?: string;
   defaultAddress?: string;
   bio?: string;

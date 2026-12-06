@@ -1,219 +1,111 @@
-import mongoose from "mongoose";
 import { NextRequest, NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
-import { FeedPost, Location } from "@/models/FeedPost";
-import Shop from "@/models/Shop";
-import SearchHistory from "@/models/SearchHistory";
+import { Prisma } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
+import { getSessionUser } from "@/lib/session";
 
-function toStr(val: unknown): string {
-  if (!val) return "";
-  if (typeof val === "string") return val;
-  if (val instanceof mongoose.Types.ObjectId) return val.toString();
-  if (typeof val === "object" && val !== null && "_id" in val) {
-    return String((val as { _id: unknown })._id);
-  }
-  return String(val);
-}
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-// Score a feed post for a customer
-function scorePost(
-  post: Record<string, unknown>,
-  userInterests: string[],
-  userLocationId?: string | null,
-): number {
-  let score = 0;
-
-  // Recency (0-30 points) — exponential decay
-  const createdAt = new Date(post.createdAt as string);
-  const hoursSinceCreation = (Date.now() - createdAt.getTime()) / (1000 * 60 * 60);
-  if (hoursSinceCreation < 1) score += 30;
-  else if (hoursSinceCreation < 6) score += 25;
-  else if (hoursSinceCreation < 24) score += 20;
-  else if (hoursSinceCreation < 72) score += 12;
-  else if (hoursSinceCreation < 168) score += 5;
-  else score += 1;
-
-  // Engagement (0-25 points)
-  const likes = (post.likes as unknown[])?.length || 0;
-  const comments = (post.comments as unknown[])?.length || 0;
-  const shares = (post.shares as number) || 0;
-  score += Math.min(15, likes * 1.5);
-  score += Math.min(8, comments * 2);
-  score += Math.min(5, shares * 2);
-
-  // Location match (0-15 points)
-  if (post.locationId && userLocationId) {
-    if (post.locationId === userLocationId) {
-      score += 15;
-    } else {
-      score += 3;
-    }
-  } else {
-    score += 5; // No location context
-  }
-
-  // Post type bonus
-  const postType = post.postType as string;
-  if (postType === "product_arrival") score += 8;
-  else if (postType === "price_drop") score += 10;
-  else if (postType === "promotion") score += 7;
-  else if (postType === "customer_request") score += 5;
-  else if (postType === "customer_review") score += 4;
-  else if (postType === "demand_signal") score += 6;
-
-  // Promotion boost
+function scorePost(post: {
+  content: string; createdAt: Date; likesCount: number; commentsCount: number; shares: number;
+  imagesUrl: string[]; isPromotion: boolean; postType: string; productSnapshot: Prisma.JsonValue | null;
+  locationSlug?: string | null;
+}, interests: string[], userLocation?: string | null) {
+  const ageHours = (Date.now() - post.createdAt.getTime()) / 3_600_000;
+  let score = ageHours < 1 ? 30 : ageHours < 6 ? 25 : ageHours < 24 ? 20 : ageHours < 72 ? 12 : ageHours < 168 ? 5 : 1;
+  score += Math.min(15, post.likesCount * 1.5) + Math.min(8, post.commentsCount * 2) + Math.min(5, post.shares * 2);
+  score += post.locationSlug && userLocation ? post.locationSlug === userLocation ? 15 : 3 : 5;
+  const postType = post.postType.toLowerCase();
+  score += postType === "pricedrop" ? 10 : postType === "productarrival" ? 8 : postType === "promotion" ? 7 : postType === "customerrequest" ? 5 : postType === "customerreview" ? 4 : postType === "demandsignal" ? 6 : 0;
   if (post.isPromotion) score += 5;
-
-  // Product attached bonus
-  if (post.product) score += 3;
-
-  // Interest match (0-10 points)
-  if (userInterests.length > 0) {
-    const content = String(post.content || "").toLowerCase();
-    const matchedInterests = userInterests.filter((interest) =>
-      content.includes(interest.toLowerCase())
-    );
-    score += Math.min(10, matchedInterests.length * 3);
-  }
-
+  if (post.productSnapshot) score += 3;
+  const content = post.content.toLowerCase();
+  score += Math.min(10, interests.filter((interest) => content.includes(interest.toLowerCase())).length * 3);
   return score;
 }
 
 export async function GET(request: NextRequest) {
   try {
-    await connectToDatabase();
     const { searchParams } = new URL(request.url);
-    const type = searchParams.get("type") || "customer"; // "customer" or "shop"
-    const locationId = searchParams.get("locationId");
-    const userId = searchParams.get("userId");
+    const type = searchParams.get("type") || "customer";
+    const locationParam = searchParams.get("locationId");
+    const authorParam = searchParams.get("authorId");
     const filter = searchParams.get("filter");
-    const page = parseInt(searchParams.get("page") || "1");
-    const limit = parseInt(searchParams.get("limit") || "20");
-    const skip = (page - 1) * limit;
-
-    // Build query
-    const query: Record<string, unknown> = {};
-    if (filter === "promotions") query.isPromotion = true;
-    if (filter === "requests") query.postType = "customer_request";
-    if (filter === "reviews") query.postType = "customer_review";
-    if (locationId) query.locationId = locationId;
-
-    // For customer feed, exclude customer_request posts (they're for shops)
-    // For shop feed, show customer_request posts
-    if (type === "customer") {
-      query.$or = [
-        { postType: { $ne: "customer_request" } },
-        { postType: { $exists: false } },
-      ];
-    }
-
-    // Fetch all candidate posts (more than needed for ranking)
-    const candidates = await FeedPost.find(query)
-      .sort({ createdAt: -1 })
-      .limit(Math.min(200, skip + limit * 3)) // Fetch more for ranking
-      .populate("authorId", "firstName lastName avatar role")
-      .lean();
-
-    // Look up shops for shop_owner authors
-    const shopOwnerIds = candidates
-      .map((p) => {
-        const authorObj = p.authorId as unknown as Record<string, unknown> | null;
-        if (authorObj && authorObj.role === "shop_owner") return toStr(p.authorId);
-        return null;
-      })
-      .filter(Boolean);
-
-    const shops = shopOwnerIds.length > 0
-      ? await Shop.find({ ownerId: { $in: shopOwnerIds } }).select("ownerId name profileImage locationId status specialties").lean()
-      : [];
-
-    const shopByOwner = new Map<string, { shopId: string; shopName: string; shopAvatar: string; locationId: string; status: string; specialties: string[] }>();
-    shops.forEach((s) => {
-      shopByOwner.set(toStr(s.ownerId), {
-        shopId: toStr(s._id),
-        shopName: String(s.name || ""),
-        shopAvatar: String(s.profileImage || ""),
-        locationId: toStr(s.locationId),
-        status: String(s.status),
-        specialties: s.specialties || [],
-      });
-    });
-
-    // Get user interests for personalization
-    let userInterests: string[] = [];
-    if (userId) {
-      const recentSearches = await SearchHistory.find({ userId: new mongoose.Types.ObjectId(userId) })
-        .sort({ timestamp: -1 })
-        .limit(20)
-        .lean();
-      userInterests = recentSearches.map((s) => s.query).filter(Boolean);
-
-      // Also get shop specialties from user's location
-      if (locationId) {
-        const nearbyShops = await Shop.find({ locationId }).select("specialties").lean();
-        nearbyShops.forEach((s) => userInterests.push(...(s.specialties || [])));
-      }
-    }
-
-    // Score and rank posts
-    const scoredPosts = candidates.map((p) => {
-      const authorObj = p.authorId as unknown as Record<string, unknown> | null;
-      const hasAuthor = authorObj && typeof authorObj === "object" && "firstName" in authorObj;
-      const ownerShop = hasAuthor && authorObj.role === "shop_owner" ? shopByOwner.get(toStr(p.authorId)) : undefined;
-      const pRecord = p as unknown as Record<string, unknown>;
-
-      const isShopOwner = hasAuthor && authorObj.role === "shop_owner";
-      const shopData = isShopOwner && ownerShop ? shopByOwner.get(toStr(p.authorId)) : null;
-
+    const requestedPage = Number.parseInt(searchParams.get("page") || "1", 10);
+    const requestedLimit = Number.parseInt(searchParams.get("limit") || "20", 10);
+    const page = Number.isFinite(requestedPage) ? Math.max(1, requestedPage) : 1;
+    const limit = Number.isFinite(requestedLimit) ? Math.min(60, Math.max(1, requestedLimit)) : 20;
+    const session = await getSessionUser(request);
+    const location = locationParam ? await prisma.location.findFirst({ where: { OR: [{ slug: locationParam }, ...(UUID_PATTERN.test(locationParam) ? [{ id: locationParam }] : [])] }, select: { id: true, slug: true } }) : null;
+    const where: Prisma.FeedPostWhereInput = {
+      ...(filter === "promotions" ? { isPromotion: true } : {}),
+      ...(filter === "requests" ? { postType: "CustomerRequest" } : {}),
+      ...(filter === "reviews" ? { postType: "CustomerReview" } : {}),
+      ...(location ? { locationId: location.id } : locationParam ? { id: "00000000-0000-0000-0000-000000000000" } : {}),
+      ...(authorParam && UUID_PATTERN.test(authorParam) ? { authorId: authorParam } : {}),
+      ...(type === "customer" ? { NOT: { postType: "CustomerRequest" } } : {}),
+    };
+    const [candidates, searches, viewer] = await Promise.all([
+      prisma.feedPost.findMany({
+        where,
+        orderBy: { createdAt: "desc" },
+        take: Math.min(200, (page - 1) * limit + limit * 3),
+        include: {
+          author: { select: { id: true, firstName: true, lastName: true, avatarUrl: true, role: true, shops: { take: 1, select: { id: true, name: true, profileImageUrl: true, locationId: true, status: true, specialties: true } } } },
+          likes: session ? { where: { userId: session.id }, select: { userId: true } } : false,
+          _count: { select: { likes: true, comments: true } },
+          relatedProduct: { select: { id: true, name: true, price: true, originalPrice: true, discount: true, imagesUrl: true, shopId: true } },
+          location: { select: { slug: true } },
+        },
+      }),
+      session ? prisma.searchHistory.findMany({ where: { userId: session.id }, orderBy: { timestamp: "desc" }, take: 20, select: { query: true } }) : Promise.resolve([]),
+      session ? prisma.user.findUnique({ where: { id: session.id }, select: { location: true } }) : Promise.resolve(null),
+    ]);
+    const interests = searches.map((entry) => entry.query);
+    const scored = candidates.map((post) => {
+      const shop = post.author.shops[0];
+      const authorName = post.author.role === "ShopOwner" ? shop?.name : `${post.author.firstName} ${post.author.lastName}`.trim();
+      const product = post.relatedProduct ? {
+        id: post.relatedProduct.id,
+        name: post.relatedProduct.name,
+        price: Number(post.relatedProduct.price),
+        originalPrice: post.relatedProduct.originalPrice === null ? undefined : Number(post.relatedProduct.originalPrice),
+        discount: post.relatedProduct.discount === null ? undefined : Number(post.relatedProduct.discount),
+        image: post.relatedProduct.imagesUrl[0],
+        shopId: post.relatedProduct.shopId,
+      } : post.productSnapshot;
       return {
-        id: p._id.toString(),
-        content: p.content,
-        images: p.images,
-        authorId: toStr(p.authorId),
-        author: hasAuthor
-          ? {
-              id: toStr(p.authorId),
-              name: shopData?.shopName || `${authorObj.firstName} ${authorObj.lastName}`,
-              avatar: shopData?.shopAvatar || authorObj.avatar,
-              role: authorObj.role,
-              shopId: ownerShop?.shopId || null,
-              shopLocationId: ownerShop?.locationId || null,
-              isShopVerified: ownerShop?.status === "verified",
-              specialties: ownerShop?.specialties || [],
-            }
-          : null,
-        locationId: p.locationId,
-        likes: p.likes?.length || 0,
-        likedBy: p.likes?.map((l) => l.toString()) || [],
-        comments: p.comments || [],
-        commentsCount: p.comments?.length || 0,
-        shares: p.shares,
-        isPromotion: p.isPromotion,
-        postType: p.postType || "general",
-        autoGenerated: p.autoGenerated || false,
-        product: p.product
-          ? { ...p.product, id: toStr(p.product.shopId), shopId: toStr(p.product.shopId) }
-          : undefined,
-        createdAt: p.createdAt,
-        updatedAt: p.updatedAt,
-        score: scorePost(pRecord, userInterests, locationId),
+        id: post.id,
+        content: post.content,
+        images: post.imagesUrl,
+        authorId: post.authorId,
+        author: {
+          id: post.author.id,
+          name: authorName || "Pakalale user",
+          avatar: shop?.profileImageUrl || post.author.avatarUrl,
+          role: post.author.role === "ShopOwner" ? "shop_owner" : post.author.role.toLowerCase(),
+          shopId: shop?.id || null,
+          shopLocationId: shop?.locationId || null,
+          isShopVerified: shop?.status === "Verified",
+          specialties: shop?.specialties || [],
+        },
+        locationId: post.location?.slug || post.locationId,
+        likes: post._count.likes,
+        likedBy: post.likes.length && session ? [session.id] : [],
+        comments: [],
+        commentsCount: post._count.comments,
+        shares: post.shares,
+        isPromotion: post.isPromotion,
+        postType: post.postType.toLowerCase(),
+        autoGenerated: post.autoGenerated,
+        product,
+        createdAt: post.createdAt,
+        updatedAt: post.updatedAt,
+        score: scorePost(post, interests, viewer?.location),
       };
-    });
-
-    scoredPosts.sort((a, b) => b.score - a.score);
-
-    const total = scoredPosts.length;
-    const paginatedPosts = scoredPosts.slice(skip, skip + limit);
-
-    return NextResponse.json({
-      posts: paginatedPosts.map((p) => ({
-        ...p,
-        score: Math.round(p.score * 100) / 100,
-      })),
-      total,
-      page,
-      totalPages: Math.ceil(total / limit),
-    });
+    }).sort((a, b) => b.score - a.score);
+    const total = await prisma.feedPost.count({ where });
+    const pagePosts = scored.slice((page - 1) * limit, page * limit).map((post) => ({ ...post, score: Math.round(post.score * 100) / 100 }));
+    return NextResponse.json({ posts: pagePosts, total, page, totalPages: Math.ceil(total / limit) });
   } catch (error) {
     console.error("Feed v2 GET error:", error);
     return NextResponse.json({ error: "Failed to fetch feed" }, { status: 500 });

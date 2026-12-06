@@ -1,146 +1,152 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
-import { Types } from "mongoose";
-import Shop from "@/models/Shop";
-import Product from "@/models/Product";
-import { Location } from "@/models/FeedPost";
+import { Prisma } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
 import { getCached, setCache, invalidateCache } from "@/lib/cache";
-import { isProductVideo } from "@/lib/product";
 import { getSessionUser } from "@/lib/session";
 
-function toStr(val: unknown): string {
-  if (!val) return "";
-  if (typeof val === "string") return val;
-  if (typeof val === "object" && val !== null && "_id" in val) {
-    return String((val as { _id: unknown })._id);
-  }
-  return String(val);
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const STATUS_TO_API = { Pending: "pending", Verified: "verified", Rejected: "rejected", Suspended: "suspended" } as const;
+const STATUS_FROM_API = { pending: "Pending", verified: "Verified", rejected: "Rejected", suspended: "Suspended" } as const;
+const PRODUCT_PREVIEW_SELECT = {
+  id: true,
+  name: true,
+  description: true,
+  price: true,
+  originalPrice: true,
+  discount: true,
+  imagesUrl: true,
+  category: true,
+  stock: true,
+  isAvailable: true,
+  views: true,
+  rating: true,
+  reviews: true,
+  tags: true,
+  createdAt: true,
+  updatedAt: true,
+} satisfies Prisma.ProductSelect;
+
+function isVideo(url: string) {
+  return /\/video\/upload\/|\.(mp4|webm|mov|avi|mkv)(\?|$)/i.test(url);
 }
 
 function hasVerificationDocuments(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const documents = value as Record<string, unknown>;
-  const knownDocuments = ["businessLicense", "taxCertificate", "nationalId"];
-  return (
-    knownDocuments.some(
-      (key) => typeof documents[key] === "string" && documents[key].trim().length > 0
-    ) ||
-    (Array.isArray(documents.other) &&
-      documents.other.some((document) => typeof document === "string" && document.trim().length > 0))
-  );
+  const docs = value as Record<string, unknown>;
+  return ["businessLicense", "taxCertificate", "nationalId"].some(
+    (key) => typeof docs[key] === "string" && docs[key].trim().length > 0
+  ) || (Array.isArray(docs.other) && docs.other.some((doc) => typeof doc === "string" && doc.trim().length > 0));
 }
 
-function emptyVerificationDocumentsFilter(): Record<string, unknown> {
+function jsonInput(value: unknown) {
+  return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
+}
+
+function ownerDto(
+  owner: { id: string; firstName: string; lastName: string; email: string; avatarUrl: string | null },
+  canSeeAccountEmail: boolean
+) {
   return {
-    $and: [
-      ...["businessLicense", "taxCertificate", "nationalId"].map((key) => ({
-        [`verificationDocuments.${key}`]: { $in: [null, ""] },
-      })),
-      {
-        "verificationDocuments.other": {
-          $not: { $elemMatch: { $nin: ["", null] } },
-        },
-      },
-    ],
+    id: owner.id,
+    firstName: owner.firstName,
+    lastName: owner.lastName,
+    ...(canSeeAccountEmail ? { email: owner.email } : {}),
+    avatar: owner.avatarUrl,
   };
+}
+
+function productDto(product: {
+  id: string;
+  name: string;
+  description: string;
+  price: Prisma.Decimal;
+  originalPrice: Prisma.Decimal | null;
+  discount: Prisma.Decimal | null;
+  imagesUrl: string[];
+  category: string;
+  stock: number;
+  isAvailable: boolean;
+  views: number;
+  rating: Prisma.Decimal | null;
+  reviews: number;
+  tags: string[];
+  createdAt: Date;
+  updatedAt: Date;
+}, shopId: string) {
+  return {
+    ...product,
+    shopId,
+    price: Number(product.price),
+    originalPrice: product.originalPrice === null ? undefined : Number(product.originalPrice),
+    discount: product.discount === null ? undefined : Number(product.discount),
+    rating: product.rating === null ? 5 : Number(product.rating),
+    images: product.imagesUrl,
+  };
+}
+
+async function resolveLocation(identifier: unknown) {
+  if (typeof identifier !== "string" || !identifier.trim()) return null;
+  const value = identifier.trim();
+  return prisma.location.findFirst({
+    where: { OR: [{ slug: value }, ...(UUID_PATTERN.test(value) ? [{ id: value }] : [])] },
+    select: { id: true, slug: true },
+  });
+}
+
+async function findShop(identifier: string) {
+  if (UUID_PATTERN.test(identifier)) {
+    const byId = await prisma.shop.findUnique({ where: { id: identifier } });
+    if (byId) return byId;
+    return prisma.shop.findFirst({ where: { ownerId: identifier } });
+  }
+  return null;
 }
 
 export async function GET(request: NextRequest) {
   try {
-    await connectToDatabase();
     const { searchParams } = new URL(request.url);
-
-    const query: Record<string, unknown> = {};
-
-    const search = searchParams.get("search");
-    if (search) {
-      query.$or = [
-        { name: { $regex: search, $options: "i" } },
-        { description: { $regex: search, $options: "i" } },
-        { specialties: { $regex: search, $options: "i" } },
-      ];
-    }
-
-    const locationId = searchParams.get("locationId");
-    if (locationId) {
-      // Callers pass either a location slug or its _id; shops store whichever
-      // was submitted, so match both so every shop shows in its location.
-      const location = await Location.findOne({
-        $or: [{ slug: locationId }, ...(Types.ObjectId.isValid(locationId) ? [{ _id: locationId }] : [])],
-      })
-        .select("slug")
-        .lean();
-      const keys = new Set([locationId]);
-      if (location) {
-        keys.add(location._id.toString());
-        if (location.slug) keys.add(location.slug);
-      }
-      query.locationId = { $in: [...keys] };
-    }
-
-    const ownerId = searchParams.get("ownerId");
-    if (ownerId) query.ownerId = ownerId;
-
-    const status = searchParams.get("status");
-    if (status) query.status = status;
-
-    const sort = searchParams.get("sort") || "rating";
-    const order = searchParams.get("order") === "asc" ? 1 : -1;
-    const trending = searchParams.get("trending") === "true";
-
+    const session = await getSessionUser(request);
     const id = searchParams.get("id");
+
     if (id) {
-      // Signed-in readers may need their own verification state, which is not
-      // part of the shared public response, so they skip the public cache.
-      const session = await getSessionUser(request);
+      if (!UUID_PATTERN.test(id)) return NextResponse.json({ error: "Shop not found" }, { status: 404 });
       const cacheKey = `shop:${id}`;
-      const cached = session ? null : getCached(cacheKey);
-      if (cached) return NextResponse.json(cached);
-
-      // Try finding by _id first, then by ownerId (shop settings passes userId)
-      const shopFields =
-        "name description ownerId locationId physicalAddress businessRegistrationNumber status contact hours coverImage profileImage images specialties rating totalReviews totalViews coordinates verificationDocuments verificationNotes infoRequestMessage infoRequestedAt rejectedReason verifiedAt verificationHistory createdAt updatedAt";
-      let shop = await Shop.findById(id).select(shopFields).lean();
-      if (!shop) {
-        shop = await Shop.findOne({ ownerId: id }).select(shopFields).lean();
+      if (!session) {
+        const cached = getCached(cacheKey);
+        if (cached) return NextResponse.json(cached);
       }
-      if (!shop) {
-        return NextResponse.json({ error: "Shop not found" }, { status: 404 });
-      }
-
-      // Fetch owner info separately — faster than populate
-      const User = (await import("@/models/User")).default;
-      const owner = await User.findById(shop.ownerId)
-        .select("firstName lastName email avatar")
-        .lean();
-
-      const productCount = await Product.countDocuments({ shopId: shop._id });
-      // Verification documents are private: only the shop's owner or an admin
-      // may read them back.
-      const canSeeVerification =
-        Boolean(session) &&
-        (session!.role === "admin" || session!.id === toStr(shop.ownerId));
-
+      const shopRecord = await findShop(id);
+      if (!shopRecord) return NextResponse.json({ error: "Shop not found" }, { status: 404 });
+      const shop = await prisma.shop.findUnique({
+        where: { id: shopRecord.id },
+        include: {
+          owner: { select: { id: true, firstName: true, lastName: true, email: true, avatarUrl: true } },
+          location: { select: { slug: true } },
+          verificationHistory: { orderBy: { createdAt: "desc" } },
+          _count: { select: { products: true } },
+        },
+      });
+      if (!shop) return NextResponse.json({ error: "Shop not found" }, { status: 404 });
+      const canSeeVerification = Boolean(session && (session.role === "admin" || session.id === shop.ownerId));
+      const canSeeOwnerAccountEmail = Boolean(session && (session.role === "admin" || session.id === shop.ownerId));
       const result = {
         shop: {
-          id: shop._id.toString(),
+          id: shop.id,
           name: shop.name,
           description: shop.description,
-          ownerId: owner
-            ? { id: toStr(owner._id), firstName: owner.firstName, lastName: owner.lastName, email: owner.email, avatar: owner.avatar }
-            : { id: toStr(shop.ownerId) },
-          locationId: shop.locationId,
+          ownerId: ownerDto(shop.owner, canSeeOwnerAccountEmail),
+          locationId: shop.location?.slug || shop.locationId,
           physicalAddress: shop.physicalAddress,
-          businessRegistrationNumber: shop.businessRegistrationNumber,
-          coordinates: shop.coordinates,
-          status: shop.status,
-          contact: shop.contact,
+          businessRegistrationNumber: canSeeVerification ? shop.businessRegistrationNumber : undefined,
+          coordinates: shop.latitude === null || shop.longitude === null ? undefined : { lat: shop.latitude, lng: shop.longitude },
+          status: STATUS_TO_API[shop.status],
+          contact: { phone: shop.contactPhone, email: shop.contactEmail, whatsapp: shop.contactWhatsapp || undefined },
           hours: shop.hours,
-          coverImage: shop.coverImage,
-          profileImage: shop.profileImage,
-          images: shop.images,
+          coverImage: shop.coverImageUrl,
+          profileImage: shop.profileImageUrl,
+          images: shop.imagesUrl,
           specialties: shop.specialties,
-          rating: shop.rating,
+          rating: shop.rating === null ? undefined : Number(shop.rating),
           totalReviews: shop.totalReviews,
           totalViews: shop.totalViews,
           verificationDocuments: canSeeVerification ? shop.verificationDocuments : undefined,
@@ -148,134 +154,102 @@ export async function GET(request: NextRequest) {
           infoRequestMessage: canSeeVerification ? shop.infoRequestMessage : undefined,
           infoRequestedAt: canSeeVerification ? shop.infoRequestedAt : undefined,
           rejectedReason: canSeeVerification ? shop.rejectedReason : undefined,
-          verificationHistory: canSeeVerification ? shop.verificationHistory : undefined,
+          verificationHistory: canSeeVerification ? shop.verificationHistory.map((entry) => ({
+            action: entry.action.toLowerCase(), note: entry.note, adminId: entry.adminId, adminName: entry.adminName, timestamp: entry.createdAt,
+          })) : undefined,
           verifiedAt: shop.verifiedAt,
-          productCount,
+          productCount: shop._count.products,
           createdAt: shop.createdAt,
           updatedAt: shop.updatedAt,
         },
       };
-      if (!canSeeVerification) setCache(cacheKey, result, 60_000); // 60s public cache
+      if (!canSeeVerification) setCache(cacheKey, result, 60_000);
       return NextResponse.json(result);
     }
 
-    // Build cache key from query params
-    const cacheKey = `shops:${JSON.stringify({ locationId, ownerId, search, status, sort, order })}`;
-    const cached = getCached(cacheKey);
-    if (cached) return NextResponse.json(cached);
-
-    const shops = await Shop.find(query)
-      .sort(trending ? { updatedAt: -1 } : { [sort]: order })
-      .select("name ownerId locationId status coverImage profileImage specialties rating totalReviews totalViews createdAt updatedAt")
-      .limit(100)
-      .lean();
-
-    if (shops.length === 0) {
-      const result = { shops: [] };
-      setCache(cacheKey, result, 60_000);
-      return NextResponse.json(result);
+    const search = searchParams.get("search")?.trim();
+    const locationParam = searchParams.get("locationId");
+    const ownerId = searchParams.get("ownerId");
+    const statusParam = searchParams.get("status");
+    const status = statusParam && statusParam in STATUS_FROM_API
+      ? STATUS_FROM_API[statusParam as keyof typeof STATUS_FROM_API]
+      : undefined;
+    const trending = searchParams.get("trending") === "true";
+    const sort = searchParams.get("sort") || "rating";
+    const direction = searchParams.get("order") === "asc" ? "asc" : "desc";
+    const cacheKey = `shops:${JSON.stringify({ locationParam, ownerId, search, status, sort, direction })}`;
+    if (!session) {
+      const cached = getCached(cacheKey);
+      if (cached) return NextResponse.json(cached);
     }
 
-    // Batch fetch owners — single query instead of N
-    const ownerIds = [...new Set(shops.map((s) => toStr(s.ownerId)).filter(Boolean))];
-    const User = (await import("@/models/User")).default;
-    const owners = ownerIds.length > 0
-      ? await User.find({ _id: { $in: ownerIds } })
-          .select("firstName lastName email avatar")
-          .lean()
-      : [];
-    const ownerMap = new Map<string, Record<string, unknown>>();
-    owners.forEach((o) => ownerMap.set(toStr(o._id), o as unknown as Record<string, unknown>));
+    const location = locationParam ? await resolveLocation(locationParam) : null;
+    const shops = locationParam && !location
+      ? []
+      : await prisma.shop.findMany({
+          where: {
+            ...(search ? { OR: [
+              { name: { contains: search, mode: "insensitive" } },
+              { description: { contains: search, mode: "insensitive" } },
+              { specialties: { has: search } },
+            ] } : {}),
+            ...(location ? { locationId: location.id } : {}),
+            ...(ownerId && UUID_PATTERN.test(ownerId) ? { ownerId } : {}),
+            ...(status ? { status } : {}),
+          },
+          orderBy: trending ? { updatedAt: "desc" } : ({ [sort === "name" || sort === "createdAt" || sort === "totalViews" ? sort : "rating"]: direction } as Prisma.ShopOrderByWithRelationInput),
+          take: 100,
+          include: {
+            owner: { select: { id: true, firstName: true, lastName: true, email: true, avatarUrl: true } },
+            location: { select: { slug: true } },
+            _count: { select: { products: true } },
+            products: {
+              where: { isAvailable: true, stock: { gt: 0 } },
+              orderBy: { updatedAt: "desc" },
+              take: 20,
+              select: PRODUCT_PREVIEW_SELECT,
+            },
+          },
+        });
 
-    // Batch count products — single aggregation instead of N queries
-    const shopIds = shops.map((s) => s._id);
-    const productCounts = await Product.aggregate([
-      { $match: { shopId: { $in: shopIds } } },
-      { $group: { _id: "$shopId", count: { $sum: 1 } } },
-    ]);    const countMap = new Map<string, number>();
-    productCounts.forEach((pc) => countMap.set(toStr(pc._id), pc.count));
-
-    // A few in-stock product media items per shop for shop-card previews.
-    const previewProducts = await Product.find({
-      shopId: { $in: shopIds },
-      isAvailable: true,
-      stock: { $gt: 0 },
-      images: { $elemMatch: { $regex: /\S/ } },
-    })
-      .sort({ updatedAt: -1 })
-      .select("name description price originalPrice discount images category stock isAvailable shopId views rating reviews tags createdAt updatedAt")
-      .limit(400)
-      .lean();
-
-    const previewMap = new Map<string, Array<Record<string, unknown>>>();
-    const previewMediaUrls = new Set<string>();
-    previewProducts.forEach((product) => {
-      const shopId = toStr(product.shopId);
-      const list = previewMap.get(shopId) || [];
-      if (list.length >= 4) return;
-      const media = product.images?.find((url) => url?.trim() && !isProductVideo(url))?.trim()
-        || product.images?.find((url) => url?.trim())?.trim();
-      if (!media || previewMediaUrls.has(media)) return;
-
-      previewMediaUrls.add(media);
-      list.push({
-        ...product,
-        images: product.images?.map((url) => url.trim()).filter(Boolean) || [],
-        id: product._id.toString(),
-        shopId,
-      });
-      previewMap.set(shopId, list);
-    });
-
-    // Build shop data with trending score
+    const usedMedia = new Set<string>();
     const shopsWithScore = shops.map((shop) => {
-      const owner = ownerMap.get(toStr(shop.ownerId));
-      const productCount = countMap.get(shop._id.toString()) || 0;
-
-      // Calculate trending score: views + products + rating + recency
-      const shopObj = shop as unknown as Record<string, unknown>;
-      let trendingScore = 0;
-      trendingScore += (Number(shopObj.totalViews) || 0) * 0.3;
-      trendingScore += productCount * 10;
-      trendingScore += (shop.rating || 0) * 20;
-      trendingScore += (shop.totalReviews || 0) * 5;
-      // Recency bonus (shops updated in last 7 days get a boost)
-      const daysSinceUpdate = (Date.now() - new Date(shop.updatedAt).getTime()) / (1000 * 60 * 60 * 24);
-      if (daysSinceUpdate < 1) trendingScore += 50;
-      else if (daysSinceUpdate < 7) trendingScore += 30;
-      else if (daysSinceUpdate < 30) trendingScore += 10;
-
+      const previewProducts = [];
+      for (const product of shop.products) {
+        if (previewProducts.length >= 4) break;
+        const media = product.imagesUrl.find((url) => url.trim() && !isVideo(url))?.trim()
+          || product.imagesUrl.find((url) => url.trim())?.trim();
+        if (!media || usedMedia.has(media)) continue;
+        usedMedia.add(media);
+        previewProducts.push(productDto(product, shop.id));
+      }
+      const daysSinceUpdate = (Date.now() - shop.updatedAt.getTime()) / 86_400_000;
+      const trendingScore = shop.totalViews * 0.3 + shop._count.products * 10 + Number(shop.rating || 0) * 20 + shop.totalReviews * 5
+        + (daysSinceUpdate < 1 ? 50 : daysSinceUpdate < 7 ? 30 : daysSinceUpdate < 30 ? 10 : 0);
       return {
-        id: shop._id.toString(),
+        id: shop.id,
         name: shop.name,
-        ownerId: owner
-          ? { id: toStr(shop.ownerId), firstName: owner.firstName, lastName: owner.lastName, email: owner.email, avatar: owner.avatar }
-          : { id: toStr(shop.ownerId) },
-        locationId: shop.locationId,
-        status: shop.status,
-        contact: shop.contact,
-        coverImage: shop.coverImage,
-        profileImage: shop.profileImage,
-        images: shop.images,
+        ownerId: ownerDto(shop.owner, Boolean(session && (session.role === "admin" || session.id === shop.ownerId))),
+        locationId: shop.location?.slug || shop.locationId,
+        status: STATUS_TO_API[shop.status],
+        contact: { phone: shop.contactPhone, email: shop.contactEmail, whatsapp: shop.contactWhatsapp || undefined },
+        coverImage: shop.coverImageUrl,
+        profileImage: shop.profileImageUrl,
+        images: shop.imagesUrl,
         specialties: shop.specialties,
-        rating: shop.rating,
+        rating: shop.rating === null ? undefined : Number(shop.rating),
         totalReviews: shop.totalReviews,
-        productCount,
-        totalViews: Number(shopObj.totalViews) || 0,
+        productCount: shop._count.products,
+        totalViews: shop.totalViews,
         trendingScore,
-        previewProducts: previewMap.get(shop._id.toString()) || [],
+        previewProducts,
         createdAt: shop.createdAt,
         updatedAt: shop.updatedAt,
       };
     });
-
-    // Sort by trending score if requested
-    if (trending) {
-      shopsWithScore.sort((a, b) => b.trendingScore - a.trendingScore);
-    }
-
+    if (trending) shopsWithScore.sort((a, b) => b.trendingScore - a.trendingScore);
     const result = { shops: shopsWithScore };
-    setCache(cacheKey, result, 60_000); // 60s cache
+    if (!session) setCache(cacheKey, result, 60_000);
     return NextResponse.json(result);
   } catch (error) {
     console.error("Shops GET error:", error);
@@ -285,121 +259,134 @@ export async function GET(request: NextRequest) {
 
 export async function PUT(request: NextRequest) {
   try {
-    const session = await import("@/lib/session").then((m) => m.getSessionUser(request));
+    const session = await getSessionUser(request);
     if (!session) return NextResponse.json({ error: "Please sign in" }, { status: 401 });
     if (session.role !== "shop_owner" && session.role !== "admin") {
       return NextResponse.json({ error: "Only shop owners can update their shop" }, { status: 403 });
     }
-    await connectToDatabase();
     const body = await request.json();
-    const { id, ...updateData } = body;
-
-    if (!id) {
+    if (typeof body.id !== "string" || !UUID_PATTERN.test(body.id)) {
       return NextResponse.json({ error: "Shop ID is required" }, { status: 400 });
     }
-
-    // Find by _id first, then by ownerId (shop settings passes userId)
-    let shop = await Shop.findById(id).lean();
-    if (!shop) {
-      shop = await Shop.findOne({ ownerId: id }).lean();
+    const shopRecord = await findShop(body.id);
+    if (!shopRecord) return NextResponse.json({ error: "Shop not found" }, { status: 404 });
+    if (session.role !== "admin" && shopRecord.ownerId !== session.id) {
+      return NextResponse.json({ error: "You can only update your own shop" }, { status: 403 });
     }
-    if (!shop) {
-      return NextResponse.json({ error: "Shop not found" }, { status: 404 });
-    }
-    // Shop owners can only update their own shop (unless admin)
-    if (session.role !== "admin") {
-      const shopOwnerId = typeof shop.ownerId === "string" ? shop.ownerId : shop.ownerId?.toString();
-      if (shopOwnerId !== session.id) {
-        return NextResponse.json({ error: "You can only update your own shop" }, { status: 403 });
-      }
-
-      const protectedFields = ["status", "verifiedAt", "verificationNotes", "rejectedReason"];
-      if (protectedFields.some((field) => Object.prototype.hasOwnProperty.call(updateData, field))) {
-        return NextResponse.json(
-          { error: "Only an administrator can change verification status or notes" },
-          { status: 403 }
-        );
-      }
+    const isAdmin = session.role === "admin";
+    const protectedFields = ["status", "verifiedAt", "verificationNotes", "rejectedReason", "infoRequestMessage", "suspendedAt", "suspendedReason"];
+    if (!isAdmin && protectedFields.some((field) => Object.prototype.hasOwnProperty.call(body, field))) {
+      return NextResponse.json({ error: "Only an administrator can change verification status or notes" }, { status: 403 });
     }
 
-    let resubmittingVerification = false;
-    const respondingToInfoRequest = Boolean(shop.infoRequestedAt);
-    if (session.role !== "admin" && updateData.verificationDocuments !== undefined) {
-      if (shop.status === "verified") {
-        return NextResponse.json({ error: "A verified shop cannot change its documents" }, { status: 409 });
-      }
-      if (!hasVerificationDocuments(updateData.verificationDocuments)) {
-        return NextResponse.json({ error: "Upload at least one verification document" }, { status: 400 });
-      }
-      if (
-        shop.status === "pending" &&
-        !respondingToInfoRequest &&
-        hasVerificationDocuments(shop.verificationDocuments)
-      ) {
+    const current = await prisma.shop.findUnique({ where: { id: shopRecord.id } });
+    if (!current) return NextResponse.json({ error: "Shop not found" }, { status: 404 });
+    const documents = body.verificationDocuments;
+    const submittingDocuments = !isAdmin && documents !== undefined;
+    if (submittingDocuments) {
+      if (current.status === "Verified") return NextResponse.json({ error: "A verified shop cannot change its documents" }, { status: 409 });
+      if (!hasVerificationDocuments(documents)) return NextResponse.json({ error: "Upload at least one verification document" }, { status: 400 });
+      if (current.status === "Pending" && !current.infoRequestedAt && hasVerificationDocuments(current.verificationDocuments)) {
         return NextResponse.json({ error: "Your documents are already under review" }, { status: 409 });
       }
-      resubmittingVerification = shop.status === "rejected";
     }
 
-    // Update using the actual shop _id
-    const isVerificationSubmission =
-      session.role !== "admin" && updateData.verificationDocuments !== undefined;
-    const submissionHistoryEntry = {
-      action: "submitted" as const,
-      note: respondingToInfoRequest
-        ? "Submitted updated documents after information request"
-        : resubmittingVerification
-        ? "Resubmitted verification documents"
-        : "Submitted verification documents",
-      timestamp: new Date(),
-    };
-    const update = resubmittingVerification || respondingToInfoRequest
-      ? {
-          $set: { ...updateData, status: "pending" },
-          $unset: { rejectedReason: 1, verifiedAt: 1, infoRequestedAt: 1, infoRequestMessage: 1 },
-          ...(isVerificationSubmission ? { $push: { verificationHistory: submissionHistoryEntry } } : {}),
-        }
-      : isVerificationSubmission
-      ? {
-          $set: updateData,
-          $push: { verificationHistory: submissionHistoryEntry },
-        }
-      : updateData;
-    const updateFilter: Record<string, unknown> = { _id: shop._id };
-    if (isVerificationSubmission) {
-      updateFilter.status = resubmittingVerification ? "rejected" : "pending";
-      if (!resubmittingVerification && !respondingToInfoRequest) {
-        Object.assign(updateFilter, emptyVerificationDocumentsFilter());
+    const requestedLocation = body.locationId === undefined ? undefined : await resolveLocation(body.locationId);
+    if (body.locationId && !requestedLocation) return NextResponse.json({ error: "Select a valid shop location" }, { status: 400 });
+    const updateData: Prisma.ShopUncheckedUpdateInput = {};
+    const stringFields = ["name", "description", "physicalAddress", "businessRegistrationNumber", "contactPhone", "contactEmail", "contactWhatsapp", "coverImageUrl", "profileImageUrl", "verificationNotes", "infoRequestMessage", "rejectedReason", "suspendedReason"] as const;
+    for (const field of stringFields) {
+      const alias = field === "coverImageUrl" ? "coverImage" : field === "profileImageUrl" ? "profileImage" : field;
+      const value = body[alias] ?? body[field];
+      if (typeof value === "string") updateData[field] = value;
+    }
+    if (body.locationId !== undefined) updateData.locationId = requestedLocation?.id ?? null;
+    if (body.contact && typeof body.contact === "object") {
+      if (typeof body.contact.phone === "string") updateData.contactPhone = body.contact.phone;
+      if (typeof body.contact.email === "string") updateData.contactEmail = body.contact.email;
+      if (typeof body.contact.whatsapp === "string") updateData.contactWhatsapp = body.contact.whatsapp;
+    }
+    if (body.profileImage !== undefined) updateData.profileImageUrl = body.profileImage;
+    if (Array.isArray(body.images)) updateData.imagesUrl = body.images.filter((image: unknown): image is string => typeof image === "string");
+    if (Array.isArray(body.specialties)) updateData.specialties = body.specialties.filter((value: unknown): value is string => typeof value === "string");
+    if (body.hours !== undefined) updateData.hours = jsonInput(body.hours);
+    if (body.verificationDocuments !== undefined && (isAdmin || submittingDocuments)) updateData.verificationDocuments = jsonInput(body.verificationDocuments);
+    if (body.status && isAdmin && body.status in STATUS_FROM_API) updateData.status = STATUS_FROM_API[body.status as keyof typeof STATUS_FROM_API];
+    if (body.verifiedAt !== undefined && isAdmin) updateData.verifiedAt = body.verifiedAt ? new Date(body.verifiedAt) : null;
+    if (body.infoRequestedAt !== undefined && isAdmin) updateData.infoRequestedAt = body.infoRequestedAt ? new Date(body.infoRequestedAt) : null;
+    if (body.suspendedAt !== undefined && isAdmin) updateData.suspendedAt = body.suspendedAt ? new Date(body.suspendedAt) : null;
+
+    const respondingToRequest = Boolean(current.infoRequestedAt);
+    const resubmitting = current.status === "Rejected";
+    if (submittingDocuments && (respondingToRequest || resubmitting)) {
+      updateData.status = "Pending";
+      updateData.rejectedReason = null;
+      updateData.verifiedAt = null;
+      updateData.infoRequestedAt = null;
+      updateData.infoRequestMessage = null;
+    }
+
+    const updated = await prisma.$transaction(async (tx) => {
+      const result = await tx.shop.update({ where: { id: current.id }, data: updateData });
+      if (submittingDocuments) {
+        await tx.shopVerificationHistory.create({
+          data: {
+            shopId: current.id,
+            action: "Submitted",
+            note: respondingToRequest ? "Submitted updated documents after information request" : resubmitting ? "Resubmitted verification documents" : "Submitted verification documents",
+          },
+        });
       }
-    }
-
-    const updatedShop = await Shop.findOneAndUpdate(updateFilter, update, { new: true }).lean();
-    if (!updatedShop) {
-      if (isVerificationSubmission) {
-        return NextResponse.json(
-          { error: "Your documents are already under review" },
-          { status: 409 }
-        );
+      if (body.profileImage !== undefined) {
+        await tx.user.update({ where: { id: current.ownerId }, data: { avatarUrl: body.profileImage } });
       }
-      return NextResponse.json({ error: "Failed to update shop" }, { status: 500 });
-    }
-
-    // Sync shop profileImage to User.avatar so it reflects everywhere
-    if (updateData.profileImage !== undefined) {
-      try {
-        const User = (await import("@/models/User")).default;
-        await User.findByIdAndUpdate(updatedShop.ownerId, { avatar: updateData.profileImage });
-        invalidateCache(`profile:${updatedShop.ownerId}`);
-      } catch (e) {
-        console.error("Failed to sync avatar:", e);
-      }
-    }
-
-    // Invalidate shops cache so new data is fetched
+      return result;
+    });
     invalidateCache("shops:");
     invalidateCache("shop:");
-
-    return NextResponse.json({ shop: { ...updatedShop, id: updatedShop._id.toString() } });
+    invalidateCache(`profile:${current.ownerId}`);
+    const responseShop = await prisma.shop.findUnique({
+      where: { id: updated.id },
+      include: {
+        owner: { select: { id: true, firstName: true, lastName: true, email: true, avatarUrl: true } },
+        location: { select: { slug: true } },
+        verificationHistory: { orderBy: { createdAt: "desc" } },
+        _count: { select: { products: true } },
+      },
+    });
+    if (!responseShop) return NextResponse.json({ error: "Failed to update shop" }, { status: 500 });
+    return NextResponse.json({
+      shop: {
+        id: responseShop.id,
+        name: responseShop.name,
+        description: responseShop.description,
+        ownerId: ownerDto(responseShop.owner, true),
+        locationId: responseShop.location?.slug || responseShop.locationId,
+        physicalAddress: responseShop.physicalAddress,
+        businessRegistrationNumber: responseShop.businessRegistrationNumber,
+        coordinates: responseShop.latitude === null || responseShop.longitude === null ? undefined : { lat: responseShop.latitude, lng: responseShop.longitude },
+        status: STATUS_TO_API[responseShop.status],
+        contact: { phone: responseShop.contactPhone, email: responseShop.contactEmail, whatsapp: responseShop.contactWhatsapp || undefined },
+        hours: responseShop.hours,
+        coverImage: responseShop.coverImageUrl,
+        profileImage: responseShop.profileImageUrl,
+        images: responseShop.imagesUrl,
+        specialties: responseShop.specialties,
+        rating: responseShop.rating === null ? undefined : Number(responseShop.rating),
+        totalReviews: responseShop.totalReviews,
+        totalViews: responseShop.totalViews,
+        verificationDocuments: responseShop.verificationDocuments,
+        verificationNotes: responseShop.verificationNotes,
+        infoRequestMessage: responseShop.infoRequestMessage,
+        infoRequestedAt: responseShop.infoRequestedAt,
+        rejectedReason: responseShop.rejectedReason,
+        verificationHistory: responseShop.verificationHistory.map((entry) => ({ action: entry.action.toLowerCase(), note: entry.note, adminId: entry.adminId, adminName: entry.adminName, timestamp: entry.createdAt })),
+        verifiedAt: responseShop.verifiedAt,
+        productCount: responseShop._count.products,
+        createdAt: responseShop.createdAt,
+        updatedAt: responseShop.updatedAt,
+      },
+    });
   } catch (error) {
     console.error("Shops PUT error:", error);
     return NextResponse.json({ error: "Failed to update shop" }, { status: 500 });

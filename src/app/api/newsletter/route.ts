@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
-import NewsletterSubscriber from "@/models/NewsletterSubscriber";
+import { prisma } from "@/lib/prisma";
 
 export async function POST(request: NextRequest) {
   try {
@@ -10,13 +9,12 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Enter a valid email address" }, { status: 400 });
     }
 
-    await connectToDatabase();
     // Upsert so subscribing twice is not an error or a way to probe the list.
-    await NewsletterSubscriber.updateOne(
-      { email: address },
-      { $setOnInsert: { email: address } },
-      { upsert: true }
-    );
+    await prisma.newsletterSubscriber.upsert({
+      where: { email: address },
+      create: { email: address },
+      update: {},
+    });
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error("Newsletter POST error:", error);

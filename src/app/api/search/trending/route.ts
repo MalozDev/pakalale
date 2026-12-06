@@ -1,33 +1,36 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
-import SearchHistory from "@/models/SearchHistory";
+import { prisma } from "@/lib/prisma";
 import { getCached, setCache } from "@/lib/cache";
 
 export async function GET(request: NextRequest) {
   try {
-    await connectToDatabase();
     const { searchParams } = new URL(request.url);
-    const limit = parseInt(searchParams.get("limit") || "10");
-    const days = parseInt(searchParams.get("days") || "7");
+    const requestedLimit = Number.parseInt(searchParams.get("limit") || "10", 10);
+    const requestedDays = Number.parseInt(searchParams.get("days") || "7", 10);
+    const limit = Number.isFinite(requestedLimit) ? Math.min(50, Math.max(1, requestedLimit)) : 10;
+    const days = Number.isFinite(requestedDays) ? Math.min(90, Math.max(1, requestedDays)) : 7;
 
     const cacheKey = `trending:${limit}:${days}`;
     const cached = getCached(cacheKey);
     if (cached) return NextResponse.json(cached);
 
-    const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
-
     // Aggregate trending searches — only include queries that returned results
-    const trending = await SearchHistory.aggregate([
-      { $match: { timestamp: { $gte: since }, resultCount: { $gt: 0 } } },
-      { $group: { _id: { $toLower: "$query" }, count: { $sum: 1 }, lastSearched: { $max: "$timestamp" } } },
-      { $sort: { count: -1, lastSearched: -1 } },
-      { $limit: limit },
-    ]);
+    const trending = await prisma.$queryRaw<Array<{ query: string; count: bigint; lastSearched: Date }>>`
+      SELECT LOWER("query") AS query,
+             COUNT(*) AS count,
+             MAX("timestamp") AS "lastSearched"
+      FROM "search_history"
+      WHERE "timestamp" >= NOW() - (${days} * INTERVAL '1 day')
+        AND "result_count" > 0
+      GROUP BY LOWER("query")
+      ORDER BY count DESC, "lastSearched" DESC
+      LIMIT ${limit}
+    `;
 
     const result = {
       trending: trending.map((t) => ({
-        query: t._id,
-        count: t.count,
+        query: t.query,
+        count: Number(t.count),
         lastSearched: t.lastSearched,
       })),
     };

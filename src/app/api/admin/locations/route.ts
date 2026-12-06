@@ -1,120 +1,114 @@
 import { NextRequest, NextResponse } from "next/server";
-import mongoose from "mongoose";
-import { connectToDatabase } from "@/lib/mongodb";
+import { LocationStatus, LocationType, Prisma } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
 import { logAdminAction, requireAdmin } from "@/lib/adminAuth";
 import { csvNextResponse } from "@/lib/csvExport";
 import { invalidateCache } from "@/lib/cache";
-import { ensureCbuLaunchLocation } from "@/lib/locationLaunch";
-import { Location } from "@/models/FeedPost";
-import LocationActivity from "@/models/LocationActivity";
-import Shop from "@/models/Shop";
-import Product from "@/models/Product";
-import User from "@/models/User";
-import Order from "@/models/Order";
-import SearchHistory from "@/models/SearchHistory";
+// import { ensureCbuLaunchLocation } from "@/lib/locationLaunch";
+
+const NODE_TYPES = {
+  province: LocationType.Province,
+  cluster: LocationType.Cluster,
+  location: LocationType.Area,
+} as const;
+const STATUSES: Record<string, LocationStatus> = {
+  active: LocationStatus.Active,
+  coming_soon: LocationStatus.ComingSoon,
+  inactive: LocationStatus.Inactive,
+};
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function isNodeType(value: unknown): value is keyof typeof NODE_TYPES {
+  return typeof value === "string" && Object.hasOwn(NODE_TYPES, value);
+}
 
 function slugify(input: string): string {
-  return input
-    .toLowerCase()
-    .trim()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "");
+  return input.toLowerCase().trim().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+function record(value: Prisma.JsonValue | null): Record<string, string> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return Object.fromEntries(Object.entries(value).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+}
+
+function jsonInput(value: unknown): Prisma.InputJsonValue {
+  return JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
+}
+
+function locationStatus(value: LocationStatus) {
+  return value === LocationStatus.ComingSoon ? "coming_soon" : value.toLowerCase();
+}
+
+function nodeHierarchy(province: string, cluster: string, location: string) {
+  return jsonInput({ country: "Zambia", province, cluster, location });
+}
+
+function validCoordinates(value: unknown) {
+  if (!value || typeof value !== "object") return null;
+  const coordinates = value as { lat?: unknown; lng?: unknown };
+  if (typeof coordinates.lat !== "number" || typeof coordinates.lng !== "number") return null;
+  if (!Number.isFinite(coordinates.lat) || !Number.isFinite(coordinates.lng)) return null;
+  if (coordinates.lat < -90 || coordinates.lat > 90 || coordinates.lng < -180 || coordinates.lng > 180) return null;
+  return { lat: coordinates.lat, lng: coordinates.lng };
 }
 
 export async function GET(request: NextRequest) {
   try {
     const auth = await requireAdmin(request, "locations:read");
     if (auth.response) return auth.response;
-
-    await connectToDatabase();
-    await ensureCbuLaunchLocation();
+    // await ensureCbuLaunchLocation();
 
     const { searchParams } = new URL(request.url);
     const search = (searchParams.get("search") || "").trim().toLowerCase();
     const statusFilter = searchParams.get("status") || "all";
-    const categoryFilter = searchParams.get("category") || "all";
     const detailSlug = searchParams.get("slug");
     const format = searchParams.get("format");
-
     const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
 
-    const [locations, allShops, allUsers, allOrders, allActivities] = await Promise.all([
-      Location.find().sort({ createdAt: 1, name: 1 }).lean(),
-      Shop.find().select("name locationId status totalViews totalSales totalRevenue rating").lean(),
-      User.find().select("location lastActiveAt createdAt").lean(),
-      Order.find().select("shopId total status locationSlug createdAt").lean(),
-      LocationActivity.find()
-        .sort({ timestamp: -1 })
-        .limit(5000)
-        .lean(),
+    const [locations, allShops, allUsers, allOrders, allActivities, topProductsRaw] = await Promise.all([
+      prisma.location.findMany({ orderBy: [{ createdAt: "asc" }, { name: "asc" }] }),
+      prisma.shop.findMany({ select: { id: true, name: true, locationId: true, status: true, totalViews: true, totalSales: true, totalRevenue: true, rating: true } }),
+      prisma.user.findMany({ select: { location: true, lastActiveAt: true, createdAt: true } }),
+      prisma.order.findMany({ select: { shopId: true, total: true, status: true, locationId: true, locationSlug: true, createdAt: true } }),
+      prisma.locationActivity.findMany({ orderBy: { timestamp: "desc" }, take: 5000 }),
+      prisma.product.findMany({ orderBy: [{ views: "desc" }, { soldCount: "desc" }], take: 400, select: { id: true, name: true, category: true, price: true, views: true, soldCount: true, shopId: true } }),
     ]);
-
-    const allShopIds = allShops.map((s) => s._id);
-    const [productCounts, topProductsRaw] = await Promise.all([
-      allShopIds.length
-        ? Product.aggregate([
-            { $match: { shopId: { $in: allShopIds } } },
-            { $group: { _id: "$shopId", count: { $sum: 1 } } },
-          ])
-        : [],
-      allShopIds.length
-        ? Product.find({ shopId: { $in: allShopIds } })
-            .sort({ views: -1, soldCount: -1 })
-            .select("name category price views soldCount shopId")
-            .limit(400)
-            .lean()
-        : [],
-    ]);
-    const prodCountByShop = new Map<string, number>(
-      productCounts.map((p: { _id: mongoose.Types.ObjectId; count: number }) => [
-        p._id.toString(),
-        p.count,
-      ])
-    );
-
-    const shopIdToLocationKey = new Map<string, string>();
-    const canonicalByKey = new Map<string, string>();
-    for (const loc of locations) {
-      const slug = (loc.slug || "").toLowerCase();
-      canonicalByKey.set(loc._id.toString(), slug);
-      canonicalByKey.set(slug, slug);
-      canonicalByKey.set(loc.name.toLowerCase(), slug);
-    }
-
-    for (const s of allShops) {
-      const key = canonicalByKey.get((s.locationId || "").toLowerCase()) || (s.locationId || "").toLowerCase();
-      shopIdToLocationKey.set(s._id.toString(), key);
-    }
-
+    const locationById = new Map(locations.map((location) => [location.id, location]));
+    const hierarchyFor = (location: (typeof locations)[number]) => {
+      const legacy = record(location.hierarchy);
+      const parent = location.parentLocationId ? locationById.get(location.parentLocationId) : undefined;
+      const grandparent = parent?.parentLocationId ? locationById.get(parent.parentLocationId) : undefined;
+      const province = location.locationType === LocationType.Province
+        ? location.name
+        : location.locationType === LocationType.Cluster
+          ? parent?.name
+          : grandparent?.name;
+      const cluster = location.locationType === LocationType.Cluster ? location.name : parent?.name;
+      return {
+        country: "Zambia",
+        province: province || legacy.province || location.province || "",
+        cluster: cluster || legacy.cluster || location.cluster || "",
+        location: location.locationType === LocationType.Area ? location.name : "",
+      };
+    };
+    const shopCounts = await prisma.product.groupBy({ by: ["shopId"], _count: { _all: true } });
+    const productCountByShop = new Map(shopCounts.map((row) => [row.shopId, row._count._all]));
     const enriched = locations.map((loc) => {
-      const slug = (loc.slug || "").toLowerCase();
-      const locKeys = new Set([slug, loc._id.toString().toLowerCase(), loc.name.toLowerCase()]);
-
-      const locShops = allShops.filter((s) => locKeys.has((s.locationId || "").toLowerCase()));
-      const locShopIds = new Set(locShops.map((s) => s._id.toString()));
-
-      const locProductsCount = locShops.reduce(
-        (acc, s) => acc + (prodCountByShop.get(s._id.toString()) || 0),
-        0
-      );
-
-      const locUsers = allUsers.filter((u) => {
-        const uLoc = (u.location || "").toLowerCase();
-        return uLoc && (locKeys.has(uLoc) || uLoc.includes(slug));
+      const slug = loc.slug.toLowerCase();
+      const hierarchy = hierarchyFor(loc);
+      const locKeys = new Set([slug, loc.id.toLowerCase(), loc.name.toLowerCase()]);
+      const locShops = allShops.filter((shop) => shop.locationId === loc.id);
+      const locShopIds = new Set(locShops.map((shop) => shop.id));
+      const locProductsCount = locShops.reduce((sum, shop) => sum + (productCountByShop.get(shop.id) || 0), 0);
+      const locUsers = allUsers.filter((user) => {
+        const userLocation = (user.location || "").toLowerCase();
+        return userLocation && (locKeys.has(userLocation) || userLocation.includes(slug));
       });
-      const activeRegisteredUsers = locUsers.filter(
-        (u) => u.lastActiveAt && new Date(u.lastActiveAt) >= sevenDaysAgo
-      ).length;
-
-      const locOrders = allOrders.filter(
-        (o) =>
-          locKeys.has((o.locationSlug || "").toLowerCase()) ||
-          locShopIds.has(o.shopId?.toString() || "")
-      );
-      const completedOrders = locOrders.filter((o) => o.status === "completed" || o.status === "delivered");
-      const locRevenue = completedOrders.reduce((sum, o) => sum + (o.total || 0), 0);
-
-      const activities = allActivities.filter((a) => a.locationSlug === slug);
+      const activeUsers = locUsers.filter((user) => user.lastActiveAt && user.lastActiveAt >= sevenDaysAgo).length;
+      const locOrders = allOrders.filter((order) => order.locationId === loc.id || order.locationSlug?.toLowerCase() === slug || locShopIds.has(order.shopId));
+      const completedOrders = locOrders.filter((order) => order.status === "Completed" || order.status === "Delivered");
+      const revenue = completedOrders.reduce((sum, order) => sum + Number(order.total), 0);
+      const activities = allActivities.filter((activity) => activity.locationSlug === slug);
       const visitorCounts = new Map<string, number>();
       let physicalVisits = 0;
       let remoteVisits = 0;
@@ -125,74 +119,67 @@ export async function GET(request: NextRequest) {
       let cartsAdded = 0;
       let transactionsInitiated = 0;
       let transactionsCompleted = 0;
-
-      for (const act of activities) {
-        visitorCounts.set(act.visitorKey, (visitorCounts.get(act.visitorKey) || 0) + 1);
-        if (act.activityType === "location_visit") {
-          if (act.presenceType === "physical_permitted") physicalVisits += 1;
+      for (const activity of activities) {
+        visitorCounts.set(activity.visitorKey, (visitorCounts.get(activity.visitorKey) || 0) + 1);
+        const activityType = activity.activityType.toLowerCase();
+        if (activityType === "locationvisit") {
+          if (activity.presenceType === "PhysicalPermitted") physicalVisits += 1;
           else remoteVisits += 1;
-        } else if (act.activityType === "product_view") productViews += 1;
-        else if (act.activityType === "shop_view") shopViews += 1;
-        else if (act.activityType === "search") searches += 1;
-        else if (act.activityType === "favorite_add") favoritesAdded += 1;
-        else if (act.activityType === "cart_add") cartsAdded += 1;
-        else if (act.activityType === "checkout_start") transactionsInitiated += 1;
-        else if (act.activityType === "order_completed") transactionsCompleted += 1;
+        } else if (activityType === "productview") productViews += 1;
+        else if (activityType === "shopview") shopViews += 1;
+        else if (activityType === "search") searches += 1;
+        else if (activityType === "favoriteadd") favoritesAdded += 1;
+        else if (activityType === "cartadd") cartsAdded += 1;
+        else if (activityType === "checkoutstart") transactionsInitiated += 1;
+        else if (activityType === "ordercompleted") transactionsCompleted += 1;
       }
-
       const uniqueVisitors = visitorCounts.size;
-      const returningVisitors = Array.from(visitorCounts.values()).filter((c) => c > 1).length;
-
+      const returningVisitors = [...visitorCounts.values()].filter((count) => count > 1).length;
       const topShops = [...locShops]
-        .sort((a, b) => (b.totalViews || 0) + (b.totalSales || 0) * 10 - ((a.totalViews || 0) + (a.totalSales || 0) * 10))
+        .sort((a, b) => b.totalViews + b.totalSales * 10 - (a.totalViews + a.totalSales * 10))
         .slice(0, 5)
-        .map((s) => ({
-          id: s._id.toString(),
-          name: s.name,
-          status: s.status,
-          views: s.totalViews || 0,
-          sales: s.totalSales || 0,
-          revenue: s.totalRevenue || 0,
+        .map((shop) => ({
+          id: shop.id,
+          name: shop.name,
+          status: shop.status.toLowerCase(),
+          views: shop.totalViews,
+          sales: shop.totalSales,
+          revenue: Number(shop.totalRevenue),
         }));
-
       const topProducts = topProductsRaw
-        .filter((p) => locShopIds.has(p.shopId?.toString() || ""))
+        .filter((product) => locShopIds.has(product.shopId))
         .slice(0, 5)
-        .map((p) => ({
-          id: p._id.toString(),
-          name: p.name,
-          category: p.category,
-          price: p.price,
-          views: p.views || 0,
-          soldCount: p.soldCount || 0,
+        .map((product) => ({
+          id: product.id,
+          name: product.name,
+          price: Number(product.price),
+          views: product.views,
+          soldCount: product.soldCount,
         }));
-
-      const totalVisits = physicalVisits + remoteVisits;
-
       return {
-        id: loc._id.toString(),
+        id: loc.id,
         name: loc.name,
         slug: loc.slug,
-        description: loc.description,
-        category: loc.category || "Market",
-        locationType: loc.locationType || "area",
-        hierarchy: loc.hierarchy || { country: "Zambia" },
-        status: loc.status || "active",
+        description: loc.description || "",
+        locationType: loc.locationType.toLowerCase(),
+        parentLocationId: loc.parentLocationId,
+        hierarchy: Object.keys(hierarchy).length ? hierarchy : { province: "", cluster: "" },
+        status: locationStatus(loc.status),
         launchedAt: loc.launchedAt || loc.createdAt,
-        boundaries: loc.boundaries || {},
-        specialties: loc.specialties || [],
-        hours: loc.hours || "",
-        contact: loc.contact || "",
-        coordinates: loc.coordinates || { lat: -15.4167, lng: 28.2833 },
+        boundaries: loc.boundaries,
+        specialties: loc.specialties,
+        hours: loc.hours,
+        contact: loc.contact,
+        coordinates: loc.latitude === null || loc.longitude === null ? { lat: -15.4167, lng: 28.2833 } : { lat: loc.latitude, lng: loc.longitude },
         registeredUsers: locUsers.length,
-        activeUsers: Math.max(activeRegisteredUsers, uniqueVisitors),
+        activeUsers: Math.max(activeUsers, uniqueVisitors),
         shopCount: locShops.length,
         productCount: locProductsCount,
         transactionCount: locOrders.length,
         completedTransactions: completedOrders.length,
-        revenue: Math.round(locRevenue * 100) / 100,
+        revenue: Math.round(revenue * 100) / 100,
         analytics: {
-          totalVisits,
+          totalVisits: physicalVisits + remoteVisits,
           uniqueVisitors,
           returningVisitors,
           physicalVisits,
@@ -210,164 +197,100 @@ export async function GET(request: NextRequest) {
       };
     });
 
-    // If single location detailed analytics requested
     if (detailSlug) {
-      const target = enriched.find(
-        (l) => l.slug === detailSlug || l.id === detailSlug
-      );
-      if (!target) {
-        return NextResponse.json({ error: "Location not found" }, { status: 404 });
-      }
-
-      const locActs = allActivities.filter((a) => a.locationSlug === target.slug);
-
-      // Most active days of week & hours
-      const byDay = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((day) => ({
-        day,
-        count: 0,
-      }));
+      const target = enriched.find((location) => location.slug === detailSlug || location.id === detailSlug);
+      if (!target) return NextResponse.json({ error: "Location not found" }, { status: 404 });
+      const locActs = allActivities.filter((activity) => activity.locationSlug === target.slug);
+      const byDay = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].map((day) => ({ day, count: 0 }));
       const byHour = Array.from({ length: 24 }, (_, hour) => ({ hour, count: 0 }));
       const categoryCounts = new Map<string, number>();
       const searchCounts = new Map<string, number>();
-      const dailyTrendMap = new Map<
-        string,
-        { date: string; physical: number; remote: number; engagements: number }
-      >();
-
-      for (let i = 13; i >= 0; i--) {
-        const d = new Date(Date.now() - i * 86400_000);
-        const key = d.toISOString().slice(0, 10);
-        dailyTrendMap.set(key, {
-          date: d.toLocaleDateString("en-US", { month: "short", day: "numeric" }),
-          physical: 0,
-          remote: 0,
-          engagements: 0,
+      const dailyTrendMap = new Map<string, { date: string; physical: number; remote: number; engagements: number }>();
+      for (let index = 13; index >= 0; index -= 1) {
+        const date = new Date(Date.now() - index * 86_400_000);
+        dailyTrendMap.set(date.toISOString().slice(0, 10), {
+          date: date.toLocaleDateString("en-US", { month: "short", day: "numeric" }), physical: 0, remote: 0, engagements: 0,
         });
       }
-
-      for (const act of locActs) {
-        const dt = new Date(act.timestamp);
-        byDay[dt.getDay()].count += 1;
-        byHour[dt.getHours()].count += 1;
-        if (act.category) {
-          categoryCounts.set(act.category, (categoryCounts.get(act.category) || 0) + 1);
+      for (const activity of locActs) {
+        const date = activity.timestamp;
+        byDay[date.getDay()].count += 1;
+        byHour[date.getHours()].count += 1;
+        if (activity.category) categoryCounts.set(activity.category, (categoryCounts.get(activity.category) || 0) + 1);
+        if (activity.searchQuery) {
+          const query = activity.searchQuery.toLowerCase();
+          searchCounts.set(query, (searchCounts.get(query) || 0) + 1);
         }
-        if (act.searchQuery) {
-          const q = act.searchQuery.toLowerCase();
-          searchCounts.set(q, (searchCounts.get(q) || 0) + 1);
-        }
-        const dayKey = dt.toISOString().slice(0, 10);
-        const bucket = dailyTrendMap.get(dayKey);
+        const bucket = dailyTrendMap.get(date.toISOString().slice(0, 10));
         if (bucket) {
           bucket.engagements += 1;
-          if (act.activityType === "location_visit") {
-            if (act.presenceType === "physical_permitted") bucket.physical += 1;
+          if (activity.activityType === "LocationVisit") {
+            if (activity.presenceType === "PhysicalPermitted") bucket.physical += 1;
             else bucket.remote += 1;
           }
         }
       }
-
-      // Include SearchHistory scoped to this location
-      const histSearches = await SearchHistory.find({ locationId: target.slug })
-        .sort({ timestamp: -1 })
-        .limit(200)
-        .lean();
-      for (const s of histSearches) {
-        const q = s.query.toLowerCase();
-        searchCounts.set(q, (searchCounts.get(q) || 0) + 1);
+      const targetLocation = locations.find((location) => location.id === target.id);
+      const searchHistory = targetLocation
+        ? await prisma.searchHistory.findMany({ where: { locationId: targetLocation.id }, orderBy: { timestamp: "desc" }, take: 200, select: { query: true } })
+        : [];
+      for (const row of searchHistory) {
+        const query = row.query.toLowerCase();
+        searchCounts.set(query, (searchCounts.get(query) || 0) + 1);
       }
-
-      const topSearches = Array.from(searchCounts.entries())
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 8)
-        .map(([query, count]) => ({ query, count }));
-
-      const topCategories = Array.from(categoryCounts.entries())
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 8)
-        .map(([category, count]) => ({ category, count }));
-
       return NextResponse.json({
         location: target,
         detail: {
           byDay,
           byHour,
-          dailyTrend: Array.from(dailyTrendMap.values()),
-          topSearches,
-          topCategories,
+          dailyTrend: [...dailyTrendMap.values()],
+          topSearches: [...searchCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([query, count]) => ({ query, count })),
+          topCategories: [...categoryCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8).map(([category, count]) => ({ category, count })),
         },
       });
     }
 
-    const filtered = enriched.filter((l) => {
-      if (statusFilter !== "all" && l.status !== statusFilter) return false;
-      if (categoryFilter !== "all" && l.category !== categoryFilter) return false;
+    const matches = enriched.filter((location) => {
+      if (statusFilter !== "all" && location.status !== statusFilter) return false;
       if (search) {
-        const hay = `${l.name} ${l.slug} ${l.category} ${l.hierarchy?.province || ""} ${l.hierarchy?.district || ""} ${l.hierarchy?.town || ""}`.toLowerCase();
-        if (!hay.includes(search)) return false;
+        const hierarchy = location.hierarchy as Record<string, string>;
+        const haystack = `${location.name} ${location.slug} ${hierarchy.province || ""} ${hierarchy.cluster || ""} ${hierarchy.location || ""}`.toLowerCase();
+        if (!haystack.includes(search)) return false;
       }
       return true;
     });
-
+    const visibleIds = new Set(matches.map((location) => location.id));
+    for (const location of matches) {
+      let parentId = location.parentLocationId;
+      while (parentId) {
+        visibleIds.add(parentId);
+        parentId = locationById.get(parentId)?.parentLocationId || null;
+      }
+    }
+    const filtered = enriched.filter((location) => visibleIds.has(location.id));
     if (format === "csv") {
       return csvNextResponse(
         `pakalale-locations-report-${new Date().toISOString().slice(0, 10)}.csv`,
-        [
-          "Location",
-          "Slug",
-          "Category",
-          "Province",
-          "District",
-          "Town",
-          "Status",
-          "Registered Users",
-          "Active Users",
-          "Physical Visits",
-          "Remote Visits",
-          "Unique Visitors",
-          "Returning Visitors",
-          "Shops",
-          "Products",
-          "Transactions",
-          "Revenue (ZMW)",
-        ],
-        filtered.map((l) => [
-          l.name,
-          l.slug,
-          l.category,
-          l.hierarchy?.province || "",
-          l.hierarchy?.district || "",
-          l.hierarchy?.town || "",
-          l.status,
-          l.registeredUsers,
-          l.activeUsers,
-          l.analytics.physicalVisits,
-          l.analytics.remoteVisits,
-          l.analytics.uniqueVisitors,
-          l.analytics.returningVisitors,
-          l.shopCount,
-          l.productCount,
-          l.transactionCount,
-          l.revenue,
-        ])
+        ["Location", "Slug", "Province", "Cluster", "Location", "Status", "Registered Users", "Active Users", "Physical Visits", "Remote Visits", "Unique Visitors", "Returning Visitors", "Shops", "Products", "Transactions", "Revenue (ZMW)"],
+        filtered.map((location) => {
+          const hierarchy = location.hierarchy as Record<string, string>;
+          return [location.name, location.slug, hierarchy.province || "", hierarchy.cluster || "", hierarchy.location || "", location.status, location.registeredUsers, location.activeUsers, location.analytics.physicalVisits, location.analytics.remoteVisits, location.analytics.uniqueVisitors, location.analytics.returningVisitors, location.shopCount, location.productCount, location.transactionCount, location.revenue];
+        })
       );
     }
 
-    const provinces = new Set(enriched.map((l) => l.hierarchy?.province).filter(Boolean));
-    const districts = new Set(enriched.map((l) => l.hierarchy?.district).filter(Boolean));
-    const towns = new Set(enriched.map((l) => l.hierarchy?.town).filter(Boolean));
-
+    const marketLocations = enriched.filter((location) => location.locationType === "area");
     return NextResponse.json({
       summary: {
-        totalLocations: enriched.length,
-        activeLocations: enriched.filter((l) => l.status === "active").length,
-        comingSoonLocations: enriched.filter((l) => l.status === "coming_soon").length,
-        inactiveLocations: enriched.filter((l) => l.status === "inactive").length,
-        totalProvinces: provinces.size,
-        totalDistricts: districts.size,
-        totalTowns: towns.size,
-        totalPhysicalVisits: enriched.reduce((s, l) => s + l.analytics.physicalVisits, 0),
-        totalRemoteVisits: enriched.reduce((s, l) => s + l.analytics.remoteVisits, 0),
+        totalLocations: marketLocations.length,
+        activeLocations: marketLocations.filter((location) => location.status === "active").length,
+        comingSoonLocations: marketLocations.filter((location) => location.status === "coming_soon").length,
+        inactiveLocations: marketLocations.filter((location) => location.status === "inactive").length,
+        totalProvinces: enriched.filter((location) => location.locationType === "province").length,
+        totalClusters: enriched.filter((location) => location.locationType === "cluster").length,
+        totalLocationsByCluster: marketLocations.length,
+        totalPhysicalVisits: enriched.reduce((sum, location) => sum + location.analytics.physicalVisits, 0),
+        totalRemoteVisits: enriched.reduce((sum, location) => sum + location.analytics.remoteVisits, 0),
       },
       locations: filtered,
     });
@@ -381,67 +304,62 @@ export async function POST(request: NextRequest) {
   try {
     const auth = await requireAdmin(request, "locations:write");
     if (auth.response) return auth.response;
-
-    await connectToDatabase();
     const body = await request.json();
-
     const name = typeof body.name === "string" ? body.name.trim() : "";
-    const slug = slugify(body.slug || name);
+    const slug = slugify(typeof body.slug === "string" ? body.slug : name);
     const description = typeof body.description === "string" ? body.description.trim() : "";
-
-    if (!name || !slug || !description) {
-      return NextResponse.json(
-        { error: "Name, slug, and description are required" },
-        { status: 400 }
-      );
+    const nodeType = body.nodeType;
+    if (!name || !slug || !isNodeType(nodeType) || (nodeType === "location" && !description)) {
+      return NextResponse.json({ error: "Name, node type, and a location description are required" }, { status: 400 });
     }
-
-    const existing = await Location.findOne({ slug }).lean();
-    if (existing) {
-      return NextResponse.json({ error: "A location with this slug already exists" }, { status: 409 });
+    const status = STATUSES[body.status] || LocationStatus.Active;
+    const coordinates = validCoordinates(body.coordinates);
+    const parentId = nodeType === "province" ? null : typeof body.parentId === "string" ? body.parentId : "";
+    if (nodeType !== "province" && (!parentId || !UUID_PATTERN.test(parentId))) {
+      return NextResponse.json({ error: "Choose the parent in the hierarchy" }, { status: 400 });
     }
-
-    const created = await Location.create({
-      name,
-      slug,
-      description,
-      category: body.category || "University",
-      locationType: body.locationType || "campus",
-      hierarchy: {
-        country: body.hierarchy?.country || "Zambia",
-        province: body.hierarchy?.province || "",
-        district: body.hierarchy?.district || "",
-        town: body.hierarchy?.town || "",
-        area: body.hierarchy?.area || "",
-      },
-      status: body.status || "active",
-      launchedAt: body.status === "active" ? new Date() : body.launchedAt ? new Date(body.launchedAt) : undefined,
-      boundaries: {
-        radiusKm: Number(body.boundaries?.radiusKm) || 3.5,
-        boundsLabel: body.boundaries?.boundsLabel || "",
-      },
-      specialties: Array.isArray(body.specialties) ? body.specialties : [],
-      hours: body.hours || "",
-      contact: body.contact || "",
-      coordinates: {
-        lat: Number(body.coordinates?.lat) || -12.8056,
-        lng: Number(body.coordinates?.lng) || 28.2397,
+    const parent = parentId
+      ? await prisma.location.findUnique({ where: { id: parentId }, include: { parent: { include: { parent: true } } } })
+      : null;
+    const expectedParentType = nodeType === "cluster" ? LocationType.Province : LocationType.Cluster;
+    if (parentId && (!parent || parent.locationType !== expectedParentType)) {
+      return NextResponse.json({ error: nodeType === "cluster" ? "Choose a province for this cluster" : "Choose a cluster for this location" }, { status: 400 });
+    }
+    const province = nodeType === "province" ? name : nodeType === "cluster" ? parent!.name : parent!.parent?.name || "";
+    const cluster = nodeType === "cluster" ? name : nodeType === "location" ? parent!.name : "";
+    const created = await prisma.location.create({
+      data: {
+        name,
+        slug,
+        description,
+        locationType: NODE_TYPES[nodeType],
+        parentLocationId: parentId,
+        province,
+        cluster,
+        hierarchy: nodeHierarchy(province, cluster, nodeType === "location" ? name : ""),
+        status,
+        launchedAt: status === LocationStatus.Active ? new Date() : body.launchedAt ? new Date(body.launchedAt) : undefined,
+        boundaries: jsonInput({ radiusKm: Number(body.radiusKm) || 3.5, boundsLabel: typeof body.boundsLabel === "string" ? body.boundsLabel : "" }),
+        specialties: Array.isArray(body.specialties) ? body.specialties.filter((value: unknown): value is string => typeof value === "string") : [],
+        hours: typeof body.hours === "string" ? body.hours : "",
+        contact: typeof body.contact === "string" ? body.contact : "",
+        ...(coordinates ? { latitude: coordinates.lat, longitude: coordinates.lng } : {}),
       },
     });
-
     invalidateCache("loc:");
-
     await logAdminAction({
       admin: auth.admin,
       action: "location.create",
       targetType: "location",
-      targetId: created._id.toString(),
+      targetId: created.id,
       targetLabel: created.name,
-      details: { slug: created.slug, status: created.status, category: created.category },
+      details: { slug: created.slug, nodeType, parentLocationId: parentId, status: locationStatus(created.status) },
     });
-
-    return NextResponse.json({ success: true, id: created._id.toString() }, { status: 201 });
+    return NextResponse.json({ success: true, id: created.id }, { status: 201 });
   } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "P2002") {
+      return NextResponse.json({ error: "A location with this slug already exists" }, { status: 409 });
+    }
     console.error("Admin locations POST error:", error);
     return NextResponse.json({ error: "Failed to create location" }, { status: 500 });
   }
@@ -451,68 +369,115 @@ export async function PUT(request: NextRequest) {
   try {
     const auth = await requireAdmin(request, "locations:write");
     if (auth.response) return auth.response;
-
-    await connectToDatabase();
     const body = await request.json();
-    const { locationId } = body;
-
-    if (!locationId) {
+    const locationId = typeof body.locationId === "string" ? body.locationId : "";
+    if (!locationId || !UUID_PATTERN.test(locationId)) {
       return NextResponse.json({ error: "locationId is required" }, { status: 400 });
     }
-
-    const loc = await Location.findById(locationId);
-    if (!loc) {
-      return NextResponse.json({ error: "Location not found" }, { status: 404 });
+    const current = await prisma.location.findUnique({
+      where: { id: locationId },
+      include: { parent: { include: { parent: true } } },
+    });
+    if (!current) return NextResponse.json({ error: "Location not found" }, { status: 404 });
+    const nodeType = current.locationType === LocationType.Province
+      ? "province"
+      : current.locationType === LocationType.Cluster
+        ? "cluster"
+        : current.locationType === LocationType.Area
+          ? "location"
+          : null;
+    if (!nodeType) return NextResponse.json({ error: "This location uses an unsupported hierarchy type" }, { status: 409 });
+    const name = typeof body.name === "string" && body.name.trim() ? body.name.trim() : current.name;
+    const parentId = nodeType === "province"
+      ? null
+      : typeof body.parentId === "string"
+        ? body.parentId
+        : current.parentLocationId;
+    if (nodeType !== "province" && !parentId) {
+      return NextResponse.json({ error: "Choose the parent in the hierarchy" }, { status: 400 });
     }
-
-    if (typeof body.name === "string" && body.name.trim()) loc.name = body.name.trim();
-    if (typeof body.description === "string" && body.description.trim()) loc.description = body.description.trim();
-    if (body.category) loc.category = body.category;
-    if (body.locationType) loc.locationType = body.locationType;
-    if (body.hierarchy) {
-      loc.hierarchy = {
-        country: body.hierarchy.country || loc.hierarchy?.country || "Zambia",
-        province: body.hierarchy.province ?? loc.hierarchy?.province,
-        district: body.hierarchy.district ?? loc.hierarchy?.district,
-        town: body.hierarchy.town ?? loc.hierarchy?.town,
-        area: body.hierarchy.area ?? loc.hierarchy?.area,
-      };
+    const parent = parentId
+      ? await prisma.location.findUnique({ where: { id: parentId }, include: { parent: { include: { parent: true } } } })
+      : null;
+    const expectedParentType = nodeType === "cluster" ? LocationType.Province : LocationType.Cluster;
+    if (parentId && (!parent || parent.locationType !== expectedParentType || parent.id === current.id)) {
+      return NextResponse.json({ error: nodeType === "cluster" ? "Choose a province for this cluster" : "Choose a cluster for this location" }, { status: 400 });
     }
-    if (body.boundaries) {
-      loc.boundaries = {
-        ...loc.boundaries,
-        radiusKm: body.boundaries.radiusKm !== undefined ? Number(body.boundaries.radiusKm) : loc.boundaries?.radiusKm,
-        boundsLabel: body.boundaries.boundsLabel ?? loc.boundaries?.boundsLabel,
-      };
+    const province = nodeType === "province" ? name : nodeType === "cluster" ? parent!.name : parent!.parent?.name || "";
+    const cluster = nodeType === "cluster" ? name : nodeType === "location" ? parent!.name : "";
+    const data: Prisma.LocationUncheckedUpdateInput = {
+      name,
+      parentLocationId: parentId,
+      province,
+      cluster,
+      hierarchy: nodeHierarchy(province, cluster, nodeType === "location" ? name : ""),
+    };
+    if (typeof body.description === "string") data.description = body.description.trim();
+    if (typeof body.radiusKm === "number" || typeof body.boundsLabel === "string") {
+      const prior = current.boundaries && typeof current.boundaries === "object" && !Array.isArray(current.boundaries) ? current.boundaries as Record<string, unknown> : {};
+      data.boundaries = jsonInput({
+        ...prior,
+        radiusKm: body.radiusKm !== undefined ? Number(body.radiusKm) : prior.radiusKm,
+        boundsLabel: body.boundsLabel ?? prior.boundsLabel,
+      });
     }
-    if (body.coordinates && body.coordinates.lat !== undefined && body.coordinates.lng !== undefined) {
-      loc.coordinates = {
-        lat: Number(body.coordinates.lat),
-        lng: Number(body.coordinates.lng),
-      };
+    if (body.coordinates !== undefined) {
+      const coordinates = validCoordinates(body.coordinates);
+      if (!coordinates) return NextResponse.json({ error: "Enter valid latitude and longitude coordinates" }, { status: 400 });
+      data.latitude = coordinates.lat;
+      data.longitude = coordinates.lng;
     }
-    if (body.status && ["active", "coming_soon", "inactive"].includes(body.status)) {
-      loc.status = body.status;
-      if (body.status === "active" && !loc.launchedAt) {
-        loc.launchedAt = new Date();
+    if (body.status && STATUSES[body.status]) {
+      data.status = STATUSES[body.status];
+      if (data.status === LocationStatus.Active && !current.launchedAt) data.launchedAt = new Date();
+    }
+    if (typeof body.hours === "string") data.hours = body.hours;
+    if (typeof body.contact === "string") data.contact = body.contact;
+    if (Array.isArray(body.specialties)) data.specialties = body.specialties.filter((value: unknown): value is string => typeof value === "string");
+    const updated = await prisma.$transaction(async (tx) => {
+      const saved = await tx.location.update({ where: { id: current.id }, data });
+      if (nodeType !== "location") {
+        const childType = nodeType === "province" ? LocationType.Cluster : LocationType.Area;
+        const children = await tx.location.findMany({
+          where: { parentLocationId: current.id, locationType: childType },
+        });
+        for (const child of children) {
+          const childProvince = nodeType === "province" ? name : province;
+          const childCluster = nodeType === "cluster" ? name : child.name;
+          await tx.location.update({
+            where: { id: child.id },
+            data: {
+              province: childProvince,
+              cluster: childCluster,
+              hierarchy: nodeHierarchy(childProvince, childCluster, childType === LocationType.Area ? child.name : ""),
+            },
+          });
+          if (nodeType === "province") {
+            const areas = await tx.location.findMany({ where: { parentLocationId: child.id, locationType: LocationType.Area } });
+            for (const area of areas) {
+              await tx.location.update({
+                where: { id: area.id },
+                data: {
+                  province: name,
+                  cluster: child.name,
+                  hierarchy: nodeHierarchy(name, child.name, area.name),
+                },
+              });
+            }
+          }
+        }
       }
-    }
-    if (typeof body.hours === "string") loc.hours = body.hours;
-    if (typeof body.contact === "string") loc.contact = body.contact;
-    if (Array.isArray(body.specialties)) loc.specialties = body.specialties;
-
-    await loc.save();
+      return saved;
+    });
     invalidateCache("loc:");
-
     await logAdminAction({
       admin: auth.admin,
       action: "location.update",
       targetType: "location",
-      targetId: loc._id.toString(),
-      targetLabel: loc.name,
-      details: { status: loc.status },
+      targetId: updated.id,
+      targetLabel: updated.name,
+      details: { status: locationStatus(updated.status) },
     });
-
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error("Admin locations PUT error:", error);

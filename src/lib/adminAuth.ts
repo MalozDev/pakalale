@@ -1,8 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
+import { AdminLogTargetType, Prisma } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
 import { getSessionUser } from "@/lib/session";
-import User from "@/models/User";
-import AdminLog from "@/models/AdminLog";
 import {
   ADMIN_ROLE_LABELS,
   hasAdminPermission,
@@ -20,6 +19,25 @@ export interface AuthenticatedAdmin {
   lastName: string;
   adminRole: AdminSubRole;
 }
+
+const ADMIN_ROLE_FROM_DB: Record<string, AdminSubRole> = {
+  SuperAdmin: "super_admin",
+  FinanceAdmin: "finance_admin",
+  VerificationOfficer: "verification_officer",
+  SupportAdmin: "support_admin",
+};
+
+const ADMIN_LOG_TARGET_FROM_API: Record<
+  "shop" | "user" | "location" | "order" | "settings" | "system",
+  AdminLogTargetType
+> = {
+  shop: AdminLogTargetType.Shop,
+  user: AdminLogTargetType.User,
+  location: AdminLogTargetType.Location,
+  order: AdminLogTargetType.Order,
+  settings: AdminLogTargetType.Settings,
+  system: AdminLogTargetType.System,
+};
 
 export async function requireAdmin(
   request: NextRequest,
@@ -42,19 +60,19 @@ export async function requireAdmin(
     };
   }
 
-  await connectToDatabase();
-  const user = await User.findById(session.id)
-    .select("email firstName lastName role adminRole status")
-    .lean();
+  const user = await prisma.user.findUnique({
+    where: { id: session.id },
+    select: { id: true, email: true, firstName: true, lastName: true, role: true, adminRole: true, status: true },
+  });
 
-  if (!user || user.role !== "admin") {
+  if (!user || user.role !== "Admin") {
     return {
       admin: null,
       response: NextResponse.json({ error: "Forbidden" }, { status: 403 }),
     };
   }
 
-  if (user.status === "suspended") {
+  if (user.status === "Suspended") {
     return {
       admin: null,
       response: NextResponse.json(
@@ -64,7 +82,17 @@ export async function requireAdmin(
     };
   }
 
-  const adminRole: AdminSubRole = user.adminRole || "super_admin";
+  const adminRole = user.adminRole ? ADMIN_ROLE_FROM_DB[user.adminRole] : undefined;
+  if (!adminRole) {
+    return {
+      admin: null,
+      response: NextResponse.json(
+        { error: "Administrator role is not configured" },
+        { status: 403 }
+      ),
+    };
+  }
+
   if (permission && !hasAdminPermission(adminRole, permission)) {
     return {
       admin: null,
@@ -77,7 +105,7 @@ export async function requireAdmin(
 
   return {
     admin: {
-      id: user._id.toString(),
+      id: user.id,
       email: user.email,
       firstName: user.firstName,
       lastName: user.lastName,
@@ -96,16 +124,20 @@ export async function logAdminAction(params: {
   details?: Record<string, unknown>;
 }) {
   try {
-    await AdminLog.create({
-      adminId: params.admin.id,
-      adminName: `${params.admin.firstName} ${params.admin.lastName}`.trim() || params.admin.email,
-      adminEmail: params.admin.email,
-      adminRole: params.admin.adminRole,
-      action: params.action,
-      targetType: params.targetType,
-      targetId: params.targetId,
-      targetLabel: params.targetLabel,
-      details: params.details,
+    await prisma.adminLog.create({
+      data: {
+        adminId: params.admin.id,
+        adminName: `${params.admin.firstName} ${params.admin.lastName}`.trim() || params.admin.email,
+        adminEmail: params.admin.email,
+        adminRole: params.admin.adminRole,
+        action: params.action,
+        targetType: ADMIN_LOG_TARGET_FROM_API[params.targetType],
+        targetId: params.targetId,
+        targetLabel: params.targetLabel,
+        details: params.details === undefined
+          ? undefined
+          : JSON.parse(JSON.stringify(params.details)) as Prisma.InputJsonValue,
+      },
     });
   } catch (err) {
     console.error("Failed to write admin log:", err);

@@ -12,7 +12,7 @@ The app's `server.ts` starts a custom HTTP server with Socket.IO and is used by 
 
 - AWS account (free tier eligible)
 - Domain name (optional but recommended for SSL)
-- Your MongoDB Atlas connection string
+- A PostgreSQL connection string for `DATABASE_URL`
 - Cloudinary API keys
 
 ## Step 1: Launch EC2 Instance
@@ -68,8 +68,8 @@ nano .env
 
 Add your environment variables:
 ```env
-# MongoDB
-MONGODB_URI=mongodb+srv://username:password@cluster.mongodb.net/pakalale?retryWrites=true&w=majority
+# PostgreSQL (Prisma)
+DATABASE_URL=postgresql://username:password@host:5432/database?sslmode=require
 
 # NextAuth
 NEXTAUTH_SECRET=your-random-secret-key-here
@@ -133,17 +133,6 @@ If you have a domain:
    ```bash
    sudo certbot certificates
    ```
-
-## Step 8: Setup MongoDB Atlas IP Whitelist
-
-1. Go to [MongoDB Atlas](https://cloud.mongodb.com/)
-2. Navigate to **Network Access**
-3. Add your EC2 public IP:
-   ```bash
-   # Get your public IP
-   curl ifconfig.me
-   ```
-4. Add this IP to the whitelist
 
 ## Useful Commands
 
@@ -224,7 +213,7 @@ pm2 restart pakalale
 - [ ] SSH key is secure (not shared)
 - [ ] Firewall is enabled (UFW)
 - [ ] Only necessary ports are open (22, 80, 443)
-- [ ] MongoDB Atlas has IP whitelist
+- [ ] PostgreSQL accepts connections only from trusted application hosts
 - [ ] Environment variables are secure
 - [ ] SSL is enabled and working
 - [ ] PM2 is configured to restart on crash
@@ -232,7 +221,7 @@ pm2 restart pakalale
 ## Next Steps
 
 1. **Setup monitoring**: Consider adding PM2 Plus or a service like UptimeRobot
-2. **Backup strategy**: Setup automated MongoDB backups
+2. **Backup strategy**: Enable automated PostgreSQL backups and point-in-time recovery
 3. **CI/CD**: Setup GitHub Actions for automatic deployments
 4. **Scaling**: If traffic grows, upgrade to t3.small or add load balancing
 

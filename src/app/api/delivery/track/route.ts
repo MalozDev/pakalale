@@ -1,15 +1,18 @@
 import { NextRequest, NextResponse } from "next/server";
-import mongoose from "mongoose";
-import { connectToDatabase } from "@/lib/mongodb";
+import { prisma } from "@/lib/prisma";
 import { createNotification } from "@/lib/notifications";
 import { getSessionUser } from "@/lib/session";
+import { DELIVERY_INTEGRATION_ENABLED } from "@/lib/delivery/config";
 import { getDeliverySnapshot } from "@/lib/delivery";
 import { emitOrderStatusChanged } from "@/lib/orderRealtime";
 import { routeFor } from "@/lib/delivery/booking";
 import type { DeliverySnapshotInput } from "@/lib/delivery/types";
-import { normalizeOrderStatus } from "@/lib/orderStatus";
-import Order from "@/models/Order";
-import Shop from "@/models/Shop";
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const STATUS_TO_API = {
+  OrderPlaced: "order_placed", Approved: "approved", AgentAssigned: "agent_assigned",
+  DeliveryInProgress: "delivery_in_progress", Delivered: "delivered", Completed: "completed", Cancelled: "cancelled",
+} as const;
 
 const PROVIDER_STATUSES: DeliverySnapshotInput["status"][] = [
   "approved",
@@ -30,32 +33,41 @@ const PROVIDER_STATUSES: DeliverySnapshotInput["status"][] = [
  * customer still has to confirm receipt before escrow is released.
  */
 export async function GET(request: NextRequest) {
+  if (!DELIVERY_INTEGRATION_ENABLED) {
+    return NextResponse.json(
+      { error: "Delivery tracking is unavailable until the delivery integration is configured", code: "DELIVERY_NOT_CONFIGURED" },
+      { status: 503 }
+    );
+  }
+
   try {
     const session = await getSessionUser(request);
     if (!session) return NextResponse.json({ error: "Please sign in" }, { status: 401 });
 
     const orderId = new URL(request.url).searchParams.get("orderId");
-    if (!orderId || !mongoose.isValidObjectId(orderId)) {
+    if (!orderId || !UUID_PATTERN.test(orderId)) {
       return NextResponse.json({ error: "Invalid order" }, { status: 400 });
     }
 
-    await connectToDatabase();
-    const order = await Order.findById(orderId)
-      .select("shopId customerId status deliveryMethod delivery deliveryAgent")
-      .lean();
+    const order = await prisma.order.findUnique({
+      where: { id: orderId },
+      include: {
+        shop: { select: { id: true, name: true, ownerId: true, latitude: true, longitude: true } },
+        delivery: true,
+      },
+    });
     if (!order) return NextResponse.json({ error: "Order not found" }, { status: 404 });
 
-    const shop = await Shop.findById(order.shopId).select("name ownerId coordinates").lean();
     const isCustomer = order.customerId.toString() === session.id;
-    const isShopOwner = shop?.ownerId?.toString() === session.id;
+    const isShopOwner = order.shop.ownerId === session.id;
     if (session.role !== "admin" && !isCustomer && !isShopOwner) {
       return NextResponse.json({ error: "You cannot track this delivery" }, { status: 403 });
     }
-    if (order.deliveryMethod === "pickup") {
+    if (order.deliveryMethod === "Pickup") {
       return NextResponse.json({ error: "Pickup orders have no courier" }, { status: 400 });
     }
 
-    const status = normalizeOrderStatus(order.status);
+    const status = STATUS_TO_API[order.status];
     const providerStatus: DeliverySnapshotInput["status"] = PROVIDER_STATUSES.includes(
       status as DeliverySnapshotInput["status"]
     )
@@ -63,102 +75,95 @@ export async function GET(request: NextRequest) {
       : "approved";
 
     const { pickup, dropoff } = routeFor({
-      id: order._id.toString(),
-      provider: order.deliveryMethod === "indrive" ? "indrive" : "yango",
-      shopName: shop?.name || "Shop",
+      id: order.id,
+      provider: order.deliveryMethod === "Indrive" ? "indrive" : "yango",
+      shopName: order.shop.name || "Shop",
       customerName: "Customer",
       customerPhone: order.deliveryAddress || "",
-      pickup: order.delivery?.pickup,
-      dropoff: order.delivery?.dropoff,
-      distanceKm: order.delivery?.distanceKm,
+      pickup: order.delivery?.pickupLat === null || order.delivery?.pickupLng === null || !order.delivery ? undefined : { lat: Number(order.delivery.pickupLat), lng: Number(order.delivery.pickupLng) },
+      dropoff: order.delivery?.dropoffLat === null || order.delivery?.dropoffLng === null || !order.delivery ? undefined : { lat: Number(order.delivery.dropoffLat), lng: Number(order.delivery.dropoffLng) },
+      distanceKm: order.delivery?.distanceKm === null || !order.delivery ? undefined : Number(order.delivery.distanceKm),
     });
 
     const snapshot = await getDeliverySnapshot({
-      orderId: order._id.toString(),
+      orderId: order.id,
       status: providerStatus,
-      externalId: order.delivery?.externalId,
-      bookedAt: order.delivery?.bookedAt,
-      dispatchedAt: order.delivery?.dispatchedAt,
+      externalId: order.delivery?.externalId || undefined,
+      bookedAt: order.delivery?.bookedAt || undefined,
+      dispatchedAt: order.delivery?.dispatchedAt || undefined,
       pickup,
       dropoff,
     });
 
-    const set: Record<string, unknown> = {
-      "delivery.stage": snapshot.stage,
-      "delivery.lastSyncedAt": new Date(),
+    const deliveryData = {
+      stage: snapshot.stage,
+      lastSyncedAt: new Date(),
+      ...(typeof snapshot.etaMinutes === "number" ? { etaMinutes: snapshot.etaMinutes } : {}),
+      ...(snapshot.trackingUrl ? { trackingUrl: snapshot.trackingUrl } : {}),
     };
-    if (snapshot.location) {
-      set["deliveryAgent.location"] = {
-        lat: snapshot.location.lat,
-        lng: snapshot.location.lng,
-        updatedAt: new Date(snapshot.location.updatedAt),
-      };
-    }
-    if (typeof snapshot.etaMinutes === "number") set["delivery.etaMinutes"] = snapshot.etaMinutes;
-    if (snapshot.trackingUrl) set["delivery.trackingUrl"] = snapshot.trackingUrl;
 
     let nextStatus = status;
     if (snapshot.stage === "delivered" && status === "delivery_in_progress") {
-      // Atomic guard: a shop marking it delivered at the same moment must not
-      // produce two notifications.
-      const delivered = await Order.findOneAndUpdate(
-        { _id: order._id, status: "delivery_in_progress" },
-        { $set: { ...set, status: "delivered", "delivery.deliveredAt": new Date() } },
-        { new: true }
-      )
-        .select("_id")
-        .lean();
+      const delivered = await prisma.$transaction(async (tx) => {
+        const claimed = await tx.order.updateMany({ where: { id: order.id, status: "DeliveryInProgress" }, data: { status: "Delivered" } });
+        if (claimed.count !== 1) return false;
+        if (order.delivery) await tx.orderDelivery.update({ where: { orderId: order.id }, data: { ...deliveryData, deliveredAt: new Date() } });
+        return true;
+      });
       if (delivered) {
         nextStatus = "delivered";
         emitOrderStatusChanged({
-          orderId: order._id.toString(),
-          customerId: order.customerId.toString(),
-          shopOwnerId: shop?.ownerId?.toString(),
-          status: nextStatus,
-          previousStatus: status,
-          deliveryMethod: order.deliveryMethod,
-        });
-        const orderRef = `#${order._id.toString().slice(-6).toUpperCase()}`;
+        orderId: order.id,
+        customerId: order.customerId,
+        shopOwnerId: order.shop.ownerId,
+        status: nextStatus,
+        previousStatus: status,
+        deliveryMethod: order.deliveryMethod.toLowerCase(),
+      });
+        const orderRef = `#${order.id.slice(-6).toUpperCase()}`;
         await Promise.all([
           createNotification({
-            userId: order.customerId.toString(),
+            userId: order.customerId,
             type: "order",
             title: `Order delivered ${orderRef}`,
-            message: `${shop?.name || "The shop"} handed your parcel to the courier and the trip is complete. Confirm you received it to close the order.`,
+            message: `${order.shop.name || "The shop"} handed your parcel to the courier and the trip is complete. Confirm you received it to close the order.`,
             actionUrl: "/customer/orders",
-            relatedId: order._id.toString(),
+            relatedId: order.id,
           }),
-          shop?.ownerId
+          order.shop.ownerId
             ? createNotification({
-                userId: shop.ownerId.toString(),
+                userId: order.shop.ownerId,
                 type: "order",
                 title: `Order delivered ${orderRef}`,
                 message: "The courier completed this trip. Waiting for the customer to confirm receipt.",
                 actionUrl: "/shop/orders",
-                relatedId: order._id.toString(),
+                relatedId: order.id,
               })
             : Promise.resolve(null),
         ]).catch((error) => console.error("Delivered notifications failed:", error));
       }
     } else {
-      await Order.updateOne({ _id: order._id }, { $set: set });
+      await prisma.$transaction(async (tx) => {
+        if (order.delivery) await tx.orderDelivery.update({ where: { orderId: order.id }, data: deliveryData });
+        if (snapshot.location) await tx.order.update({ where: { id: order.id }, data: { deliveryAgentLat: snapshot.location.lat, deliveryAgentLng: snapshot.location.lng, deliveryAgentLocationUpdatedAt: new Date(snapshot.location.updatedAt) } });
+      });
     }
 
     return NextResponse.json({
       tracking: {
-        orderId: order._id.toString(),
+        orderId: order.id,
         status: nextStatus,
-        provider: order.delivery?.provider || "yango",
+        provider: order.delivery?.provider.toLowerCase() || "yango",
         stage: snapshot.stage,
         mock: snapshot.mock,
         etaMinutes: snapshot.etaMinutes ?? order.delivery?.etaMinutes,
         trackingUrl: snapshot.trackingUrl || order.delivery?.trackingUrl,
-        location: snapshot.location || order.deliveryAgent?.location,
+        location: snapshot.location || (order.deliveryAgentLat === null || order.deliveryAgentLng === null ? undefined : { lat: order.deliveryAgentLat, lng: order.deliveryAgentLng, updatedAt: order.deliveryAgentLocationUpdatedAt }),
         agent: {
-          name: order.deliveryAgent?.name,
-          phone: order.deliveryAgent?.phone,
-          vehicle: order.deliveryAgent?.vehicle,
-          plate: order.deliveryAgent?.plate,
+          name: order.deliveryAgentName,
+          phone: order.deliveryAgentPhone,
+          vehicle: order.deliveryAgentVehicle,
+          plate: order.deliveryAgentPlate,
         },
         pickup,
         dropoff,
