@@ -91,12 +91,13 @@ export default function AdminUsersPage() {
 function AdminUsersContent() {
   const searchParams = useSearchParams();
   const { user } = useAuthStore();
-  const isSuperAdmin = (user?.adminRole || "super_admin") === "super_admin";
+  const isSuperAdmin = user?.adminRole === "super_admin";
   const canWrite = hasAdminPermission(user?.adminRole, "users:write");
 
   const [users, setUsers] = useState<UserData[]>([]);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const initialRole = searchParams.get("role");
   const initialStatus = searchParams.get("status");
   const initialRegistered = searchParams.get("registered");
@@ -154,16 +155,26 @@ function AdminUsersContent() {
   useEffect(() => {
     let active = true;
     fetch(`/api/admin/users?${buildParams()}`)
-      .then((res) => res.json())
+      .then(async (res) => {
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(typeof data.error === "string" ? data.error : "Failed to fetch users");
+        }
+        return data;
+      })
       .then((data) => {
         if (!active) return;
+        setLoadError(null);
         setUsers(data.users || []);
         setSummary(data.summary || null);
         setTotalPages(data.totalPages || 1);
         setTotal(data.total || 0);
       })
-      .catch(() => {
-        if (active) toast.error("Failed to fetch users");
+      .catch((error: unknown) => {
+        if (!active) return;
+        const message = error instanceof Error ? error.message : "Failed to fetch users";
+        setLoadError(message);
+        toast.error(message);
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -414,6 +425,11 @@ function AdminUsersContent() {
       {loading ? (
         <div className="flex items-center justify-center py-12">
           <Loader2 className="h-6 w-6 animate-spin text-brand" />
+        </div>
+      ) : loadError ? (
+        <div className="text-center py-12 text-destructive" role="alert">
+          <p className="text-sm font-medium">Could not load users</p>
+          <p className="mt-1 text-xs">{loadError}</p>
         </div>
       ) : users.length === 0 ? (
         <div className="text-center py-12 text-muted-foreground">

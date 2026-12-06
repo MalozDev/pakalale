@@ -15,6 +15,17 @@ interface OrderStatusUpdate {
   cancellationReason?: string;
 }
 
+interface PickupLocationUpdate {
+  orderId: string;
+  customerId: string;
+  shopOwnerId?: string;
+  updatedAt: string;
+  sharing: boolean;
+  distanceKm?: number;
+  speedKmh?: number | null;
+  etaMinutes?: number | null;
+}
+
 function getIo(): IoLike | null {
   const global = globalThis as typeof globalThis & { __pakalaleIo?: IoLike };
   return global.__pakalaleIo ?? null;
@@ -57,5 +68,33 @@ export function emitOrderStatusChanged(update: OrderStatusUpdate) {
     }
   } catch (error) {
     console.error("Failed to emit order status update:", error);
+  }
+}
+
+export function emitPickupLocationUpdated(update: PickupLocationUpdate) {
+  const io = getIo();
+  if (!io) {
+    console.warn("Pickup location update was not sent: Socket.IO server is unavailable");
+    return;
+  }
+
+  const payload = {
+    orderId: update.orderId,
+    updatedAt: update.updatedAt,
+    sharing: update.sharing,
+    distanceKm: update.distanceKm,
+    speedKmh: update.speedKmh,
+    etaMinutes: update.etaMinutes,
+  };
+  const recipients = new Set(
+    [update.customerId, update.shopOwnerId].filter((userId): userId is string => Boolean(userId))
+  );
+
+  try {
+    for (const userId of recipients) {
+      io.to(`user:${userId}`).emit("pickup_location_updated", payload);
+    }
+  } catch (error) {
+    console.error("Failed to emit pickup location update:", error);
   }
 }

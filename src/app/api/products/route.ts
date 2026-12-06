@@ -1,126 +1,149 @@
-import mongoose from "mongoose";
 import { NextRequest, NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
-import Product from "@/models/Product";
-import Shop from "@/models/Shop";
-import { Location } from "@/models/FeedPost";
+import { Prisma } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
+import { getSessionUser } from "@/lib/session";
 
-// Keep the populated shop reference on public product cards so the storefront
-// can show "Sold by <shop>" without a second request per product.
-function toShopRef(val: unknown) {
-  if (!val) return "";
-  if (typeof val === "string") return val;
-  if (val instanceof mongoose.Types.ObjectId) return val.toString();
-  if (typeof val === "object" && val !== null && "_id" in val) {
-    const shop = val as Record<string, unknown>;
-    return {
-      id: String(shop._id),
-      name: typeof shop.name === "string" ? shop.name : "",
-      locationId: typeof shop.locationId === "string" ? shop.locationId : "",
-      rating: typeof shop.rating === "number" ? shop.rating : 0,
-    };
-  }
-  return String(val);
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const PRODUCT_INCLUDE = {
+  shop: {
+    select: {
+      id: true,
+      name: true,
+      locationId: true,
+      rating: true,
+      location: { select: { slug: true } },
+    },
+  },
+} satisfies Prisma.ProductInclude;
+
+type ProductWithShop = Prisma.ProductGetPayload<{ include: typeof PRODUCT_INCLUDE }>;
+
+const SORT_COLUMNS: Record<string, string> = {
+  createdAt: 'p."created_at"',
+  updatedAt: 'p."updated_at"',
+  price: 'p."price"',
+  rating: 'p."rating"',
+  views: 'p."views"',
+  soldCount: 'p."sold_count"',
+  name: 'p."name"',
+  demandScore: 'p."demand_score"',
+};
+
+function serializeProduct(product: ProductWithShop) {
+  const { shop, imagesUrl, price, originalPrice, discount, rating, ...fields } = product;
+  return {
+    ...fields,
+    id: product.id,
+    price: Number(price),
+    originalPrice: originalPrice === null ? undefined : Number(originalPrice),
+    discount: discount === null ? undefined : Number(discount),
+    images: imagesUrl,
+    rating: rating === null ? 5 : Number(rating),
+    shopId: {
+      id: shop.id,
+      name: shop.name,
+      locationId: shop.location?.slug || shop.locationId || "",
+      rating: shop.rating === null ? 0 : Number(shop.rating),
+    },
+  };
+}
+
+async function findShop(identifier: unknown) {
+  if (typeof identifier !== "string" || !UUID_PATTERN.test(identifier)) return null;
+  const byId = await prisma.shop.findUnique({ where: { id: identifier } });
+  if (byId) return byId;
+  return prisma.shop.findFirst({ where: { ownerId: identifier } });
+}
+
+function serializeInputJson(value: unknown) {
+  return value === undefined ? undefined : JSON.parse(JSON.stringify(value)) as Prisma.InputJsonValue;
 }
 
 export async function GET(request: NextRequest) {
   try {
-    await connectToDatabase();
     const { searchParams } = new URL(request.url);
-
-    const query: Record<string, unknown> = {};
-
-    const search = searchParams.get("search");
+    const filters: Prisma.Sql[] = [];
+    const search = searchParams.get("search")?.trim();
     if (search) {
-      // Escape user input so searches like "c++" or "(new" are literal text.
-      const pattern = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      query.$or = [
-        { name: { $regex: pattern, $options: "i" } },
-        { tags: { $regex: pattern, $options: "i" } },
-        { category: { $regex: pattern, $options: "i" } },
-        { description: { $regex: pattern, $options: "i" } },
-      ];
+      const term = `%${search}%`;
+      filters.push(Prisma.sql`(p."name" ILIKE ${term} OR p."description" ILIKE ${term} OR p."category" ILIKE ${term} OR EXISTS (SELECT 1 FROM unnest(p."tags") AS tag(value) WHERE tag.value ILIKE ${term}))`);
     }
 
-    // Repeat the param (?category=a&category=b) to match any of several categories.
-    const categoryParams = searchParams.getAll("category").filter((value) => value && value !== "all");
-    if (categoryParams.length === 1) {
-      query.category = categoryParams[0];
-    } else if (categoryParams.length > 1) {
-      query.category = { $in: categoryParams };
-    }
-
-    // Product media filters distinguish photo-only callers from mixed-media listings.
-    if (searchParams.get("hasMedia") === "true") {
-      query.images = { $elemMatch: { $regex: /\S/ } };
-    } else if (searchParams.get("hasImage") === "true") {
-      query.images = { $elemMatch: { $gt: "", $not: /\/video\/upload\/|\.(mp4|webm|mov|avi|mkv)(\?|$)/i } };
-    }
-
-    if (searchParams.get("onSale") === "true") {
-      query.$expr = { $gt: ["$originalPrice", "$price"] };
-    }
+    const categories = searchParams.getAll("category").filter((category) => category && category !== "all");
+    if (categories.length) filters.push(Prisma.sql`p."category" IN (${Prisma.join(categories)})`);
 
     const shopIdParam = searchParams.get("shopId");
     if (shopIdParam) {
-      // Resolve ownerId to Shop._id if needed
-      let resolvedShopId = shopIdParam;
-      const existingShop = await Shop.findById(shopIdParam).select("_id").lean();
-      if (!existingShop) {
-        // The passed ID might be an ownerId (user ID) — find the shop by ownerId
-        const shopByOwner = await Shop.findOne({ ownerId: shopIdParam }).select("_id").lean();
-        if (shopByOwner) {
-          resolvedShopId = shopByOwner._id.toString();
-        }
-      }
-      query.shopId = resolvedShopId;
+      const shop = await findShop(shopIdParam);
+      if (!shop) return NextResponse.json({ products: [], total: 0, page: 1, totalPages: 0, categories: [] });
+      filters.push(Prisma.sql`p."shop_id" = ${shop.id}::uuid`);
     }
 
     const available = searchParams.get("available");
-    if (available === "true") {
-      query.isAvailable = true;
-    }
+    if (available === "true") filters.push(Prisma.sql`p."is_available" = true`);
 
-    // Market filter: products do not store a location, so resolve the shops in
-    // that market (by id or slug) and filter products by those shop ids.
     const locationId = searchParams.get("locationId");
     if (locationId && !shopIdParam) {
-      const locationQuery: Record<string, unknown>[] = [{ slug: locationId }];
-      if (mongoose.isValidObjectId(locationId)) locationQuery.push({ _id: locationId });
-      const location = await Location.findOne({ $or: locationQuery }).lean();
-      const locationIds = [locationId, location?._id?.toString(), location?.slug].filter(Boolean) as string[];
-      const shopsInLocation = await Shop.find({ locationId: { $in: locationIds } }).select("_id").lean();
-      query.shopId = { $in: shopsInLocation.map((shop) => shop._id) };
+      const location = await prisma.location.findFirst({
+        where: {
+          OR: [
+            { slug: locationId },
+            ...(UUID_PATTERN.test(locationId) ? [{ id: locationId }] : []),
+          ],
+        },
+        select: { id: true },
+      });
+      if (!location) return NextResponse.json({ products: [], total: 0, page: 1, totalPages: 0, categories: [] });
+      filters.push(Prisma.sql`p."shop_id" IN (SELECT s."id" FROM "shops" s WHERE s."location_id" = ${location.id}::uuid)`);
     }
 
-    const sort = searchParams.get("sort") || "createdAt";
-    const order = searchParams.get("order") === "asc" ? 1 : -1;
+    if (searchParams.get("onSale") === "true") filters.push(Prisma.sql`p."original_price" > p."price"`);
+    if (searchParams.get("hasMedia") === "true") {
+      filters.push(Prisma.sql`EXISTS (SELECT 1 FROM unnest(p."images_url") AS media(url) WHERE btrim(media.url) <> '')`);
+    } else if (searchParams.get("hasImage") === "true") {
+      filters.push(Prisma.sql`EXISTS (
+        SELECT 1 FROM unnest(p."images_url") AS media(url)
+        WHERE btrim(media.url) <> ''
+          AND position('/video/upload/' in lower(media.url)) = 0
+          AND lower(split_part(media.url, '?', 1)) NOT LIKE '%.mp4'
+          AND lower(split_part(media.url, '?', 1)) NOT LIKE '%.webm'
+          AND lower(split_part(media.url, '?', 1)) NOT LIKE '%.mov'
+          AND lower(split_part(media.url, '?', 1)) NOT LIKE '%.avi'
+          AND lower(split_part(media.url, '?', 1)) NOT LIKE '%.mkv'
+      )`);
+    }
 
-    const page = parseInt(searchParams.get("page") || "1");
-    const limit = parseInt(searchParams.get("limit") || "50");
+    if (filters.length === 0) filters.push(Prisma.sql`true`);
+    const where = Prisma.join(filters, " AND ");
+    const requestedPage = Number.parseInt(searchParams.get("page") || "1", 10);
+    const requestedLimit = Number.parseInt(searchParams.get("limit") || "50", 10);
+    const page = Number.isFinite(requestedPage) ? Math.max(1, requestedPage) : 1;
+    const limit = Number.isFinite(requestedLimit) ? Math.min(100, Math.max(1, requestedLimit)) : 50;
     const skip = (page - 1) * limit;
+    const sortColumn = SORT_COLUMNS[searchParams.get("sort") || "createdAt"] || SORT_COLUMNS.createdAt;
+    const direction = searchParams.get("order") === "asc" ? "ASC" : "DESC";
 
-    const [products, total, categories] = await Promise.all([
-      Product.find(query)
-        .sort({ [sort]: order })
-        .skip(skip)
-        .limit(limit)
-        .populate("shopId", "name locationId rating")
-        .lean(),
-      Product.countDocuments(query),
-      Product.distinct("category", { isAvailable: true }),
+    const [countRows, productIds, categoryRows] = await Promise.all([
+      prisma.$queryRaw<Array<{ total: bigint }>>(Prisma.sql`SELECT COUNT(*) AS total FROM "products" p WHERE ${where}`),
+      prisma.$queryRaw<Array<{ id: string }>>(Prisma.sql`SELECT p."id" FROM "products" p WHERE ${where} ORDER BY ${Prisma.raw(sortColumn)} ${Prisma.raw(direction)} LIMIT ${limit} OFFSET ${skip}`),
+      prisma.product.findMany({ where: { isAvailable: true }, distinct: ["category"], select: { category: true } }),
     ]);
+    const total = Number(countRows[0]?.total || 0);
+    const ids = productIds.map((product) => product.id);
+    const products = ids.length
+      ? await prisma.product.findMany({ where: { id: { in: ids } }, include: PRODUCT_INCLUDE })
+      : [];
+    const productsById = new Map(products.map((product) => [product.id, product]));
 
     return NextResponse.json({
-      products: products.map((p) => ({
-        ...p,
-        id: p._id.toString(),
-        shopId: toShopRef(p.shopId),
-      })),
+      products: ids.flatMap((id) => {
+        const product = productsById.get(id);
+        return product ? [serializeProduct(product)] : [];
+      }),
       total,
       page,
       totalPages: Math.ceil(total / limit),
-      categories: (categories as string[]).filter(Boolean).sort((a, b) => a.localeCompare(b)),
+      categories: categoryRows.map((row) => row.category).filter(Boolean).sort((a, b) => a.localeCompare(b)),
     });
   } catch (error) {
     console.error("Products GET error:", error);
@@ -130,39 +153,47 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    const session = await import("@/lib/session").then((m) => m.getSessionUser(request));
+    const session = await getSessionUser(request);
     if (!session) return NextResponse.json({ error: "Please sign in" }, { status: 401 });
     if (session.role !== "shop_owner" && session.role !== "admin") {
       return NextResponse.json({ error: "Only shop owners can add products" }, { status: 403 });
     }
-    await connectToDatabase();
+
     const body = await request.json();
-
-    if (typeof body.description !== "string" || !body.description.trim()) {
-      return NextResponse.json({ error: "Product description is required" }, { status: 400 });
+    const shop = await findShop(body.shopId);
+    if (!shop) return NextResponse.json({ error: "Shop not found" }, { status: 404 });
+    if (session.role !== "admin" && shop.ownerId !== session.id) {
+      return NextResponse.json({ error: "You can only add products to your own shop" }, { status: 403 });
     }
-
-    // Products can be shown with photos, videos, or both.
-    const hasProductMedia = Array.isArray(body.images) && body.images.some(
-      (media: unknown) => typeof media === "string" && media.trim()
-    );
-    if (!hasProductMedia) {
-      return NextResponse.json({ error: "At least one product photo or video is required" }, { status: 400 });
+    if (typeof body.name !== "string" || !body.name.trim() || typeof body.description !== "string" || !body.description.trim()) {
+      return NextResponse.json({ error: "Product name and description are required" }, { status: 400 });
     }
-
-    // Resolve ownerId to Shop._id if the shopId is actually a user ID
-    if (body.shopId) {
-      const existingShop = await Shop.findById(body.shopId).select("_id").lean();
-      if (!existingShop) {
-        const shopByOwner = await Shop.findOne({ ownerId: body.shopId }).select("_id").lean();
-        if (shopByOwner) {
-          body.shopId = shopByOwner._id;
-        }
-      }
+    if (typeof body.category !== "string" || !body.category.trim() || !Number.isFinite(Number(body.price)) || Number(body.price) < 0) {
+      return NextResponse.json({ error: "A valid category and price are required" }, { status: 400 });
     }
+    const images = Array.isArray(body.images) ? body.images.filter((image: unknown): image is string => typeof image === "string" && image.trim().length > 0) : [];
+    if (!images.length) return NextResponse.json({ error: "At least one product photo or video is required" }, { status: 400 });
 
-    const product = await Product.create(body);
-    return NextResponse.json({ product: { ...product.toObject(), id: product._id.toString() } }, { status: 201 });
+    const product = await prisma.product.create({
+      data: {
+        shopId: shop.id,
+        name: body.name.trim(),
+        description: body.description,
+        price: Number(body.price),
+        originalPrice: body.originalPrice === undefined || body.originalPrice === null ? undefined : Number(body.originalPrice),
+        discount: body.discount === undefined || body.discount === null ? undefined : Number(body.discount),
+        imagesUrl: images,
+        category: body.category.trim(),
+        stock: Number.isInteger(Number(body.stock)) && Number(body.stock) >= 0 ? Number(body.stock) : 0,
+        isAvailable: body.isAvailable !== false,
+        tags: Array.isArray(body.tags) ? body.tags.filter((tag: unknown): tag is string => typeof tag === "string") : [],
+        brand: typeof body.brand === "string" ? body.brand : undefined,
+        color: typeof body.color === "string" ? body.color : undefined,
+        attributes: serializeInputJson(body.attributes),
+      },
+      include: PRODUCT_INCLUDE,
+    });
+    return NextResponse.json({ product: serializeProduct(product) }, { status: 201 });
   } catch (error) {
     console.error("Products POST error:", error);
     return NextResponse.json({ error: "Failed to create product" }, { status: 500 });
@@ -171,29 +202,38 @@ export async function POST(request: NextRequest) {
 
 export async function PUT(request: NextRequest) {
   try {
-    const session = await import("@/lib/session").then((m) => m.getSessionUser(request));
+    const session = await getSessionUser(request);
     if (!session) return NextResponse.json({ error: "Please sign in" }, { status: 401 });
     if (session.role !== "shop_owner" && session.role !== "admin") {
       return NextResponse.json({ error: "Only shop owners can update products" }, { status: 403 });
     }
-    await connectToDatabase();
-    const body = await request.json();
-    const { id, ...updateData } = body;
 
-    if (!id) {
+    const body = await request.json();
+    if (typeof body.id !== "string" || !UUID_PATTERN.test(body.id)) {
       return NextResponse.json({ error: "Product ID is required" }, { status: 400 });
     }
-
-    if (updateData.description !== undefined && (typeof updateData.description !== "string" || !updateData.description.trim())) {
-      return NextResponse.json({ error: "Product description is required" }, { status: 400 });
+    const existing = await prisma.product.findUnique({ where: { id: body.id }, include: { shop: { select: { ownerId: true } } } });
+    if (!existing) return NextResponse.json({ error: "Product not found" }, { status: 404 });
+    if (session.role !== "admin" && existing.shop.ownerId !== session.id) {
+      return NextResponse.json({ error: "You can only update your own products" }, { status: 403 });
     }
 
-    const product = await Product.findByIdAndUpdate(id, updateData, { new: true }).lean();
-    if (!product) {
-      return NextResponse.json({ error: "Product not found" }, { status: 404 });
+    const data: Prisma.ProductUncheckedUpdateInput = {};
+    for (const field of ["name", "description", "category", "brand", "color"] as const) {
+      if (typeof body[field] === "string") data[field] = body[field];
     }
+    for (const field of ["price", "originalPrice", "discount"] as const) {
+      if (body[field] === null && field !== "price") data[field] = null;
+      else if (body[field] !== undefined && Number.isFinite(Number(body[field])) && Number(body[field]) >= 0) data[field] = Number(body[field]);
+    }
+    if (body.stock !== undefined && Number.isInteger(Number(body.stock)) && Number(body.stock) >= 0) data.stock = Number(body.stock);
+    if (typeof body.isAvailable === "boolean") data.isAvailable = body.isAvailable;
+    if (Array.isArray(body.images)) data.imagesUrl = body.images.filter((image: unknown): image is string => typeof image === "string");
+    if (Array.isArray(body.tags)) data.tags = body.tags.filter((tag: unknown): tag is string => typeof tag === "string");
+    if (body.attributes !== undefined) data.attributes = serializeInputJson(body.attributes);
 
-    return NextResponse.json({ product: { ...product, id: product._id.toString() } });
+    const product = await prisma.product.update({ where: { id: existing.id }, data, include: PRODUCT_INCLUDE });
+    return NextResponse.json({ product: serializeProduct(product) });
   } catch (error) {
     console.error("Products PUT error:", error);
     return NextResponse.json({ error: "Failed to update product" }, { status: 500 });
@@ -202,22 +242,25 @@ export async function PUT(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   try {
-    const session = await import("@/lib/session").then((m) => m.getSessionUser(request));
+    const session = await getSessionUser(request);
     if (!session) return NextResponse.json({ error: "Please sign in" }, { status: 401 });
     if (session.role !== "shop_owner" && session.role !== "admin") {
       return NextResponse.json({ error: "Only shop owners can delete products" }, { status: 403 });
     }
-    await connectToDatabase();
-    const { searchParams } = new URL(request.url);
-    const id = searchParams.get("id");
+    const id = new URL(request.url).searchParams.get("id");
+    if (!id || !UUID_PATTERN.test(id)) return NextResponse.json({ error: "Product ID is required" }, { status: 400 });
 
-    if (!id) {
-      return NextResponse.json({ error: "Product ID is required" }, { status: 400 });
+    const product = await prisma.product.findUnique({ where: { id }, include: { shop: { select: { ownerId: true } } } });
+    if (!product) return NextResponse.json({ success: true });
+    if (session.role !== "admin" && product.shop.ownerId !== session.id) {
+      return NextResponse.json({ error: "You can only delete your own products" }, { status: 403 });
     }
-
-    await Product.findByIdAndDelete(id);
+    await prisma.product.delete({ where: { id } });
     return NextResponse.json({ success: true });
   } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "P2003") {
+      return NextResponse.json({ error: "This product is part of an order and cannot be deleted" }, { status: 409 });
+    }
     console.error("Products DELETE error:", error);
     return NextResponse.json({ error: "Failed to delete product" }, { status: 500 });
   }

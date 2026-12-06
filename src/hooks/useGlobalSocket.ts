@@ -128,6 +128,10 @@ export function useGlobalSocket(userId?: string) {
       }
     );
 
+    socket.on("pickup_location_updated", (data: { orderId: string; updatedAt: string; sharing: boolean }) => {
+      window.dispatchEvent(new CustomEvent("pickup-location-updated", { detail: data }));
+    });
+
     // Count visible signed-in time; the server caps gaps to avoid counting idle tabs.
     const sendHeartbeat = () => {
       if (document.visibilityState !== "visible") return;

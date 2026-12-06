@@ -4,7 +4,7 @@ import { useEffect, useState } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useForm } from "react-hook-form";
+import { useForm, useWatch } from "react-hook-form";
 import {
   ArrowLeft,
   ArrowRight,
@@ -46,11 +46,23 @@ interface ShopOwnerForm {
   phone: string;
   password: string;
   confirmPassword: string;
-  locationId: string;
   shopName: string;
   shopDescription: string;
-  specialties: string;
+  locationId: string;
 }
+
+interface SignupLocation {
+  id: string;
+  name: string;
+  slug: string;
+  status: string;
+  provinceId: string | null;
+  province: string | null;
+  clusterId: string | null;
+  cluster: string | null;
+}
+
+
 
 // Keep someone who signed up mid-checkout on their way to placing the order.
 function destinationAfterSignup(role: string) {
@@ -73,7 +85,9 @@ export default function SignupPage() {
   const [resending, setResending] = useState(false);
   const [resendMessage, setResendMessage] = useState("");
   const [showPassword, setShowPassword] = useState(false);
-  const [locations, setLocations] = useState<Array<{ id: string; name: string; slug: string }>>([]);
+  const [locations, setLocations] = useState<SignupLocation[]>([]);
+  const [selectedProvince, setSelectedProvince] = useState<string>("");
+  const [selectedCluster, setSelectedCluster] = useState<string>("");
   const [selectedSpecialties, setSelectedSpecialties] = useState<string[]>([]);
 
   useEffect(() => {
@@ -85,15 +99,31 @@ export default function SignupPage() {
   useEffect(() => {
     fetch("/api/locations")
       .then((r) => r.json())
-      .then((data) => setLocations(data.locations || []))
+      .then((data) => setLocations(Array.isArray(data.locations) ? data.locations : []))
       .catch(() => {});
   }, []);
+
+  const locationMap = new Map(locations.map((location) => [location.id, location]));
+  const provinces = [...new Map(
+    locations
+      .filter((location) => location.status.toLowerCase() === "active" && location.provinceId && location.province)
+      .map((location) => [location.provinceId, { id: location.provinceId, name: location.province }])
+  ).values()];
+  const clusters = selectedProvince
+    ? [...new Map(
+        locations
+          .filter((location) => location.status.toLowerCase() === "active" && location.provinceId === selectedProvince && location.clusterId && location.cluster)
+          .map((location) => [location.clusterId, { id: location.clusterId, name: location.cluster }])
+      ).values()]
+    : [];
+  const clusterLocations = selectedCluster
+    ? locations.filter((location) => location.status.toLowerCase() === "active" && location.clusterId === selectedCluster)
+    : [];
 
   const customerForm = useForm<CustomerForm>();
   const shopForm = useForm<ShopOwnerForm>();
 
-  const selectedLocationId = shopForm.watch("locationId");
-  const selectedLocationName = locations.find((loc) => loc.id === selectedLocationId)?.name;
+  const selectedLocationId = useWatch({ control: shopForm.control, name: "locationId" });
 
   useEffect(() => {
     shopForm.register("locationId", { required: "Required" });
@@ -521,27 +551,94 @@ export default function SignupPage() {
                       <div className="space-y-1">
                         <Label className="text-xs">Location</Label>
                         <div className="relative">
-                          <MapPin className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground pointer-events-none z-10" />
                           {locations.length > 0 ? (
-                            <Select
-                              value={selectedLocationId || ""}
-                              onValueChange={(value) =>
-                                shopForm.setValue("locationId", value ?? "", { shouldDirty: true, shouldValidate: true })
-                              }
-                            >
-                              <SelectTrigger className="h-10 w-full pl-9 pr-3 bg-muted border-border text-left">
-                                <span className={`block truncate text-sm ${selectedLocationName ? "text-foreground" : "text-muted-foreground"}`}>
-                                  {selectedLocationName || "Select a location"}
-                                </span>
-                              </SelectTrigger>
-                              <SelectContent>
-                                {locations.map((loc) => (
-                                  <SelectItem key={loc.id} value={loc.id}>
-                                    {loc.name}
-                                  </SelectItem>
-                                ))}
-                              </SelectContent>
-                            </Select>
+                            <div className="space-y-3">
+                              <div>
+                                <Label className="text-xs">Province</Label>
+                                <div className="relative">
+                                  <MapPin className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+                                  <Select
+                                    value={selectedProvince || ""}
+                                    onValueChange={(value) => {
+                                      setSelectedProvince(value || "");
+                                      setSelectedCluster("");
+                                      shopForm.setValue("locationId", "", { shouldDirty: true, shouldValidate: true });
+                                    }}
+                                  >
+                                    <SelectTrigger className="h-10 w-full pl-9 pr-3 bg-muted border-border text-left">
+                                      <span className={`block truncate text-sm ${selectedProvince ? "text-foreground" : "text-muted-foreground"}`}>
+                                        {selectedProvince ? provinces.find((province) => province.id === selectedProvince)?.name || selectedProvince : "Select a province"}
+                                      </span>
+                                    </SelectTrigger>
+                                    <SelectContent>
+                                      <SelectItem value="">Select a province</SelectItem>
+                                      {provinces.map((province) => (
+                                        <SelectItem key={province.id} value={province.id}>
+                                          {province.name}
+                                        </SelectItem>
+                                      ))}
+                                    </SelectContent>
+                                  </Select>
+                                </div>
+                              </div>
+
+                              {selectedProvince && (
+                                <div>
+                                  <Label className="text-xs">Cluster</Label>
+                                  <div className="relative">
+                                    <MapPin className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+                                    <Select
+                                      value={selectedCluster || ""}
+                                      onValueChange={(value) => {
+                                        setSelectedCluster(value || "");
+                                        shopForm.setValue("locationId", "", { shouldDirty: true, shouldValidate: true });
+                                      }}
+                                    >
+                                      <SelectTrigger className="h-10 w-full pl-9 pr-3 bg-muted border-border text-left">
+                                        <span className={`block truncate text-sm ${selectedCluster ? "text-foreground" : "text-muted-foreground"}`}>
+                                          {selectedCluster ? clusters.find((cluster) => cluster.id === selectedCluster)?.name || selectedCluster : "Select a cluster"}
+                                        </span>
+                                      </SelectTrigger>
+                                      <SelectContent>
+                                        <SelectItem value="">Select a cluster</SelectItem>
+                                        {clusters.map((cluster) => (
+                                          <SelectItem key={cluster.id} value={cluster.id}>
+                                            {cluster.name}
+                                          </SelectItem>
+                                        ))}
+                                      </SelectContent>
+                                    </Select>
+                                  </div>
+                                </div>
+                              )}
+
+                              {selectedProvince && selectedCluster && (
+                                <div>
+                                  <Label className="text-xs">Location</Label>
+                                  <div className="relative">
+                                    <MapPin className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
+                                    <Select
+                                      value={selectedLocationId || ""}
+                                      onValueChange={(value) => shopForm.setValue("locationId", value ?? "", { shouldDirty: true, shouldValidate: true })}
+                                    >
+                                      <SelectTrigger className="h-10 w-full pl-9 pr-3 bg-muted border-border text-left">
+                                        <span className={`block truncate text-sm ${selectedLocationId ? "text-foreground" : "text-muted-foreground"}`}>
+                                          {selectedLocationId ? locationMap.get(selectedLocationId)?.name || selectedLocationId : "Select a location"}
+                                        </span>
+                                      </SelectTrigger>
+                                      <SelectContent>
+                                        <SelectItem value="">Select a location</SelectItem>
+                                        {clusterLocations.map((loc) => (
+                                          <SelectItem key={loc.id} value={loc.id}>
+                                            {loc.name}
+                                          </SelectItem>
+                                        ))}
+                                      </SelectContent>
+                                    </Select>
+                                  </div>
+                                </div>
+                              )}
+                            </div>
                           ) : (
                             <Input
                               value=""
@@ -552,9 +649,6 @@ export default function SignupPage() {
                             />
                           )}
                         </div>
-                        {locations.length === 0 && (
-                          <p className="text-[10px] text-muted-foreground">New locations are added from the admin panel.</p>
-                        )}
                       </div>
                     </div>
 

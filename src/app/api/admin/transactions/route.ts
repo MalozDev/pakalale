@@ -1,26 +1,24 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
+import { Prisma } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
 import { logAdminAction, requireAdmin } from "@/lib/adminAuth";
-import {
-  classifyOrderTransaction,
-  getPendingTransactionStage,
-  getPlatformRates,
-} from "@/lib/adminTransactions";
+import { classifyOrderTransaction, getPendingTransactionStage, getPlatformRates } from "@/lib/adminTransactions";
 import { csvNextResponse } from "@/lib/csvExport";
-import { refundOrderPayment, settleOrderPayment } from "@/lib/escrow";
-import { emitOrderStatusChanged } from "@/lib/orderRealtime";
-import { normalizeOrderStatus } from "@/lib/orderStatus";
-import Order from "@/models/Order";
-import Shop from "@/models/Shop";
-import User from "@/models/User";
-import Product from "@/models/Product";
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const STATUS_TO_API = {
+  OrderPlaced: "order_placed",
+  Approved: "approved",
+  AgentAssigned: "agent_assigned",
+  DeliveryInProgress: "delivery_in_progress",
+  Delivered: "delivered",
+  Completed: "completed",
+  Cancelled: "cancelled",
+} as const;
 export async function GET(request: NextRequest) {
   try {
     const auth = await requireAdmin(request, "transactions:read");
     if (auth.response) return auth.response;
-
-    await connectToDatabase();
     const { searchParams } = new URL(request.url);
     const search = (searchParams.get("search") || "").trim().toLowerCase();
     const statusFilter = searchParams.get("status") || "all";
@@ -28,21 +26,17 @@ export async function GET(request: NextRequest) {
     const dateFrom = searchParams.get("dateFrom");
     const dateTo = searchParams.get("dateTo");
     const format = searchParams.get("format");
-    const page = Math.max(1, parseInt(searchParams.get("page") || "1", 10));
-    const limit = Math.min(100, Math.max(1, parseInt(searchParams.get("limit") || "20", 10)));
-
+    const requestedPage = Number.parseInt(searchParams.get("page") || "1", 10);
+    const requestedLimit = Number.parseInt(searchParams.get("limit") || "20", 10);
+    const page = Number.isFinite(requestedPage) ? Math.max(1, requestedPage) : 1;
+    const limit = Number.isFinite(requestedLimit) ? Math.min(100, Math.max(1, requestedLimit)) : 20;
     const rates = await getPlatformRates();
-
-    const dateQuery: Record<string, unknown> = {};
-    if (dateFrom || dateTo) {
-      const createdAt: Record<string, Date> = {};
-      if (dateFrom) createdAt.$gte = new Date(dateFrom);
-      if (dateTo) {
-        const end = new Date(dateTo);
-        end.setHours(23, 59, 59, 999);
-        createdAt.$lte = end;
-      }
-      dateQuery.createdAt = createdAt;
+    const createdAt: Prisma.DateTimeFilter = {};
+    if (dateFrom && !Number.isNaN(new Date(dateFrom).getTime())) createdAt.gte = new Date(dateFrom);
+    if (dateTo && !Number.isNaN(new Date(dateTo).getTime())) {
+      const end = new Date(dateTo);
+      end.setHours(23, 59, 59, 999);
+      createdAt.lte = end;
     }
 
     const now = new Date();
@@ -52,70 +46,52 @@ export async function GET(request: NextRequest) {
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
     const periodStart = weekStart < monthStart ? weekStart : monthStart;
 
-    const [orders, periodTotals] = await Promise.all([
-      Order.find(dateQuery).sort({ createdAt: -1 }).lean(),
-      Order.aggregate([
-        { $match: { createdAt: { $gte: periodStart, $lte: now } } },
-        {
-          $group: {
-            _id: null,
-            todayCount: {
-              $sum: { $cond: [{ $gte: ["$createdAt", todayStart] }, 1, 0] },
-            },
-            todayAmount: {
-              $sum: {
-                $cond: [{ $gte: ["$createdAt", todayStart] }, { $ifNull: ["$total", 0] }, 0],
-              },
-            },
-            last7DaysCount: {
-              $sum: { $cond: [{ $gte: ["$createdAt", weekStart] }, 1, 0] },
-            },
-            last7DaysAmount: {
-              $sum: {
-                $cond: [{ $gte: ["$createdAt", weekStart] }, { $ifNull: ["$total", 0] }, 0],
-              },
-            },
-            thisMonthCount: {
-              $sum: { $cond: [{ $gte: ["$createdAt", monthStart] }, 1, 0] },
-            },
-            thisMonthAmount: {
-              $sum: {
-                $cond: [{ $gte: ["$createdAt", monthStart] }, { $ifNull: ["$total", 0] }, 0],
-              },
-            },
-          },
+    const [orders, periodOrders] = await Promise.all([
+      prisma.order.findMany({
+        where: Object.keys(createdAt).length ? { createdAt } : {},
+        orderBy: { createdAt: "desc" },
+        include: {
+          customer: { select: { id: true, firstName: true, lastName: true, email: true, phone: true } },
+          shop: { select: { id: true, name: true, locationId: true, location: { select: { slug: true } } } },
+          items: { include: { product: { select: { name: true, category: true } } } },
+          escrow: true,
+          delivery: true,
         },
-      ]),
+      }),
+      prisma.order.findMany({
+        where: { createdAt: { gte: periodStart, lte: now } },
+        select: { createdAt: true, total: true },
+      }),
     ]);
-
-    const customerIds = [...new Set(orders.map((o) => o.customerId?.toString()).filter(Boolean))];
-    const shopIds = [...new Set(orders.map((o) => o.shopId?.toString()).filter(Boolean))];
-    const productIds = [
-      ...new Set(orders.flatMap((o) => (o.items || []).map((i) => i.productId?.toString())).filter(Boolean)),
-    ];
-
-    const [customers, shops, products] = await Promise.all([
-      customerIds.length
-        ? User.find({ _id: { $in: customerIds } }).select("firstName lastName email phone").lean()
-        : [],
-      shopIds.length
-        ? Shop.find({ _id: { $in: shopIds } }).select("name locationId contact").lean()
-        : [],
-      productIds.length
-        ? Product.find({ _id: { $in: productIds } }).select("name category price").lean()
-        : [],
-    ]);
-
-    const customerMap = new Map(customers.map((c) => [c._id.toString(), c]));
-    const shopMap = new Map(shops.map((s) => [s._id.toString(), s]));
-    const productMap = new Map(products.map((p) => [p._id.toString(), p]));
+    const periodTotals = {
+      today: { count: 0, amount: 0 },
+      last7Days: { count: 0, amount: 0 },
+      thisMonth: { count: 0, amount: 0 },
+    };
+    for (const order of periodOrders) {
+      const amount = Number(order.total);
+      if (order.createdAt >= todayStart) {
+        periodTotals.today.count += 1;
+        periodTotals.today.amount += amount;
+      }
+      if (order.createdAt >= weekStart) {
+        periodTotals.last7Days.count += 1;
+        periodTotals.last7Days.amount += amount;
+      }
+      if (order.createdAt >= monthStart) {
+        periodTotals.thisMonth.count += 1;
+        periodTotals.thisMonth.amount += amount;
+      }
+    }
+    for (const totals of Object.values(periodTotals)) {
+      totals.amount = Math.round(totals.amount * 100) / 100;
+    }
 
     let totalValue = 0;
     let successfulCount = 0;
     let pendingCount = 0;
     let failedCount = 0;
     let refundedCount = 0;
-
     const enriched = orders.map((order) => {
       const c = classifyOrderTransaction(order, rates.commissionRate);
       if (c.txStatus === "successful") {
@@ -130,64 +106,47 @@ export async function GET(request: NextRequest) {
         refundedCount += 1;
       }
 
-      const customer = customerMap.get(order.customerId?.toString() || "");
-      const shop = shopMap.get(order.shopId?.toString() || "");
       const items = (order.items || []).map((item) => {
-        const prod = productMap.get(item.productId?.toString() || "");
         return {
-          productId: item.productId?.toString() || "",
-          productName: prod?.name || "Product",
-          category: prod?.category || "",
+          productId: item.productId,
+          productName: item.product.name,
+          category: item.product.category,
           quantity: item.quantity,
-          price: item.price,
+          price: Number(item.unitPrice),
         };
       });
 
-      const idStr = order._id.toString();
+      const idStr = order.id;
       const reference = order.escrow?.reference || `TXN-${idStr.slice(-8).toUpperCase()}`;
-      const pendingStage =
-        c.txStatus === "pending" ? getPendingTransactionStage(order) : null;
+      const pendingStage = c.txStatus === "pending" ? getPendingTransactionStage(order) : null;
       const pendingPartyName = pendingStage
         ? pendingStage.party === "shop"
-          ? shop?.name || "Name unavailable"
+          ? order.shop.name || "Name unavailable"
           : pendingStage.party === "customer"
-            ? customer
-              ? `${customer.firstName} ${customer.lastName}`.trim() || "Name unavailable"
-              : "Name unavailable"
-            : order.deliveryAgent?.name || "Name unavailable"
+            ? `${order.customer.firstName} ${order.customer.lastName}`.trim() || "Name unavailable"
+            : order.deliveryAgentName || "Name unavailable"
         : undefined;
-      const failureParty =
-        c.txStatus !== "failed"
-          ? undefined
-          : order.cancellation?.side ||
-            (order.paymentStatus === "failed" ? "payment" : "unknown");
-      const failurePartyName =
-        failureParty === "shop"
-          ? shop?.name || "Name unavailable"
-          : failureParty === "customer"
-            ? customer
-              ? `${customer.firstName} ${customer.lastName}`.trim() || "Name unavailable"
-              : "Name unavailable"
-            : undefined;
-      const failureReason =
-        c.txStatus !== "failed"
-          ? undefined
-          : order.cancellation?.reason ||
-            (order.paymentStatus === "failed"
-              ? order.adminNotes ||
-                "Payment was marked failed, but no provider failure detail was recorded."
-              : "This order was cancelled before a reason was recorded.");
+      const failureParty = c.txStatus !== "failed"
+        ? undefined
+        : order.paymentStatus === "Failed" ? "payment" : "unknown";
+      const failurePartyName = failureParty === "payment" ? "Payment provider" : undefined;
+      const failureReason = c.txStatus !== "failed"
+        ? undefined
+        : order.adminNotes ||
+          (order.paymentStatus === "Failed"
+            ? "Payment was marked failed, but no provider failure detail was recorded."
+            : "This order was cancelled before a reason was recorded.");
 
       return {
-        id: idStr,
+        id: order.id,
         reference,
-        buyerId: order.customerId?.toString() || "",
-        buyerName: customer ? `${customer.firstName} ${customer.lastName}`.trim() : "Customer",
-        buyerEmail: customer?.email || "",
-        buyerPhone: order.customerPhone || customer?.phone || "",
-        shopId: order.shopId?.toString() || "",
-        shopName: shop?.name || "Shop",
-        shopLocation: shop?.locationId || "",
+        buyerId: order.customerId,
+        buyerName: `${order.customer.firstName} ${order.customer.lastName}`.trim() || "Customer",
+        buyerEmail: order.customer.email,
+        buyerPhone: order.customerPhone || order.customer.phone || "",
+        shopId: order.shopId,
+        shopName: order.shop.name || "Shop",
+        shopLocation: order.shop.location?.slug || order.shop.locationId || "",
         items,
         itemSummary: items.map((i) => `${i.productName} x${i.quantity}`).join(", "),
         subtotal: c.goodsAmount,
@@ -204,29 +163,24 @@ export async function GET(request: NextRequest) {
         failureParty,
         failurePartyName,
         failureReason,
-        orderStatus: order.status,
-        escrowStatus: order.escrow?.status || "none",
+        orderStatus: STATUS_TO_API[order.status],
+        escrowStatus: order.escrow?.status.toLowerCase() || "none",
         heldAt: order.escrow?.heldAt,
         releasedAt: order.escrow?.releasedAt,
         refundedAt: order.escrow?.refundedAt,
-        deliveryMethod: order.deliveryMethod || "pickup",
+        deliveryMethod: order.deliveryMethod.toLowerCase(),
         deliveryAddress: order.deliveryAddress || "",
         adminNotes: order.adminNotes || "",
         createdAt: order.createdAt,
         updatedAt: order.updatedAt,
       };
     });
-
-    const filtered = enriched.filter((tx) => {
-      if (statusFilter !== "all" && tx.status !== statusFilter) return false;
-      if (paymentFilter !== "all" && tx.paymentMethod !== paymentFilter) return false;
-      if (search) {
-        const hay = `${tx.id} ${tx.reference} ${tx.buyerName} ${tx.buyerEmail} ${tx.shopName} ${tx.itemSummary}`.toLowerCase();
-        if (!hay.includes(search)) return false;
-      }
+    const filtered = enriched.filter((transaction) => {
+      if (statusFilter !== "all" && transaction.status !== statusFilter) return false;
+      if (paymentFilter !== "all" && transaction.paymentMethod !== paymentFilter) return false;
+      if (search && !`${transaction.id} ${transaction.reference} ${transaction.buyerName} ${transaction.buyerEmail} ${transaction.shopName} ${transaction.itemSummary}`.toLowerCase().includes(search)) return false;
       return true;
     });
-
     if (format === "csv") {
       return csvNextResponse(
         `pakalale-transactions-${new Date().toISOString().slice(0, 10)}.csv`,
@@ -274,11 +228,6 @@ export async function GET(request: NextRequest) {
         ])
       );
     }
-
-    const total = filtered.length;
-    const totalPages = Math.max(1, Math.ceil(total / limit));
-    const paged = filtered.slice((page - 1) * limit, page * limit);
-
     return NextResponse.json({
       summary: {
         totalValue: Math.round(totalValue * 100) / 100,
@@ -287,25 +236,12 @@ export async function GET(request: NextRequest) {
         pendingCount,
         failedCount,
         refundedCount,
-        periods: {
-          today: {
-            count: periodTotals[0]?.todayCount || 0,
-            amount: Math.round((periodTotals[0]?.todayAmount || 0) * 100) / 100,
-          },
-          last7Days: {
-            count: periodTotals[0]?.last7DaysCount || 0,
-            amount: Math.round((periodTotals[0]?.last7DaysAmount || 0) * 100) / 100,
-          },
-          thisMonth: {
-            count: periodTotals[0]?.thisMonthCount || 0,
-            amount: Math.round((periodTotals[0]?.thisMonthAmount || 0) * 100) / 100,
-          },
-        },
+        periods: periodTotals,
       },
-      transactions: paged,
-      total,
+      transactions: filtered.slice((page - 1) * limit, page * limit),
+      total: filtered.length,
       page,
-      totalPages,
+      totalPages: Math.max(1, Math.ceil(filtered.length / limit)),
     });
   } catch (error) {
     console.error("Admin transactions GET error:", error);
@@ -317,109 +253,69 @@ export async function PUT(request: NextRequest) {
   try {
     const auth = await requireAdmin(request, "transactions:write");
     if (auth.response) return auth.response;
-
-    await connectToDatabase();
     const body = await request.json();
     const { orderId, action, note } = body;
-
-    if (!orderId || !action) {
+    if (typeof orderId !== "string" || !UUID_PATTERN.test(orderId) || typeof action !== "string") {
       return NextResponse.json({ error: "orderId and action are required" }, { status: 400 });
     }
 
-    const order = await Order.findById(orderId);
-    if (!order) {
-      return NextResponse.json({ error: "Transaction not found" }, { status: 404 });
-    }
-    const previousStatus = normalizeOrderStatus(order.status);
+    const order = await prisma.order.findUnique({ where: { id: orderId }, include: { escrow: true, items: true } });
+    if (!order) return NextResponse.json({ error: "Transaction not found" }, { status: 404 });
 
     if (action === "refund") {
-      await refundOrderPayment(order._id);
-      order.paymentStatus = "refunded";
-      order.status = "cancelled";
-      if (!order.escrow) {
-        order.escrow = {
-          status: "refunded",
-          amount: order.total,
-          goodsAmount: order.subtotal || order.total,
-          deliveryFee: order.deliveryFee || 0,
-          refundedAt: new Date(),
-        };
-      } else {
-        order.escrow.status = "refunded";
-        order.escrow.refundedAt = new Date();
-      }
-      if (note) order.adminNotes = note;
-      await order.save();
-
-      await logAdminAction({
-        admin: auth.admin,
-        action: "order.refund",
-        targetType: "order",
-        targetId: order._id.toString(),
-        targetLabel: order.escrow?.reference || order._id.toString(),
-        details: { note, amount: order.total },
+      await prisma.$transaction(async (tx) => {
+        await tx.order.update({ where: { id: order.id }, data: { paymentStatus: "Refunded", status: "Cancelled", ...(typeof note === "string" ? { adminNotes: note } : {}) } });
+        if (order.escrow) await tx.orderEscrow.updateMany({ where: { orderId, status: "Held" }, data: { status: "Refunded", refundedAt: new Date() } });
+        else await tx.orderEscrow.create({ data: { orderId, status: "Refunded", amount: order.total, goodsAmount: order.subtotal, deliveryFee: order.deliveryFee, refundedAt: new Date() } });
+        const restocked = await tx.order.updateMany({ where: { id: order.id, inventoryRestockedAt: null }, data: { inventoryRestockedAt: new Date() } });
+        if (restocked.count) for (const item of order.items) await tx.product.update({ where: { id: item.productId }, data: { stock: { increment: item.quantity }, isAvailable: true } });
       });
 
-      const shop = await Shop.findById(order.shopId).select("ownerId").lean();
-      emitOrderStatusChanged({
-        orderId: order._id.toString(),
-        customerId: order.customerId.toString(),
-        shopOwnerId: shop?.ownerId?.toString(),
-        status: order.status,
-        previousStatus,
-        deliveryMethod: order.deliveryMethod,
-        actorId: auth.admin.id,
-      });
-
+      await logAdminAction({ admin: auth.admin, action: "order.refund", targetType: "order", targetId: order.id, targetLabel: order.escrow?.reference || order.id, details: { note, amount: Number(order.total) } });
       return NextResponse.json({ success: true });
     }
 
     if (action === "release_escrow") {
-      await settleOrderPayment(order._id);
-      order.paymentStatus = "paid";
-      if (order.status !== "completed") order.status = "completed";
-      if (note) order.adminNotes = note;
-      await order.save();
+      if (!["Delivered", "Completed"].includes(order.status)) {
+        return NextResponse.json({ error: "An order must be delivered before escrow can be released" }, { status: 409 });
+      }
+      if (order.paymentMethod === "AirtelMoney" && order.paymentStatus !== "Paid") {
+        return NextResponse.json(
+          { error: "Payment has not been verified; escrow cannot be released", code: "PAYMENT_NOT_VERIFIED" },
+          { status: 409 }
+        );
+      }
+      if (order.escrow?.status !== "Held" && order.escrow?.status !== "Cash") {
+        return NextResponse.json({ error: "This transaction has no releasable escrow" }, { status: 409 });
+      }
+      if (order.escrow.status === "Cash" && !(typeof note === "string" && note.trim())) {
+        return NextResponse.json({ error: "A note confirming cash collection is required" }, { status: 400 });
+      }
 
-      await logAdminAction({
-        admin: auth.admin,
-        action: "order.release_escrow",
-        targetType: "order",
-        targetId: order._id.toString(),
-        targetLabel: order.escrow?.reference || order._id.toString(),
-        details: { note, amount: order.total },
+      await prisma.$transaction(async (tx) => {
+        if (order.escrow?.status === "Held") {
+          await tx.orderEscrow.updateMany({ where: { orderId, status: "Held" }, data: { status: "Released", shopPayout: order.escrow.goodsAmount, courierPayout: order.escrow.deliveryFee, releasedAt: new Date() } });
+        } else if (order.escrow?.status === "Cash") {
+          await tx.orderEscrow.updateMany({ where: { orderId, status: "Cash", releasedAt: null }, data: { releasedAt: new Date() } });
+        }
+        await tx.order.update({ where: { id: order.id }, data: { paymentStatus: "Paid", status: "Completed", ...(typeof note === "string" ? { adminNotes: note } : {}) } });
+        const sale = await tx.order.updateMany({ where: { id: order.id, saleRecordedAt: null }, data: { saleRecordedAt: new Date() } });
+        if (sale.count) {
+          for (const item of order.items) await tx.product.update({ where: { id: item.productId }, data: { soldCount: { increment: item.quantity }, lastSoldAt: new Date() } });
+          await tx.shop.update({ where: { id: order.shopId }, data: { totalSales: { increment: 1 }, totalRevenue: { increment: order.total } } });
+        }
       });
 
-      const shop = await Shop.findById(order.shopId).select("ownerId").lean();
-      emitOrderStatusChanged({
-        orderId: order._id.toString(),
-        customerId: order.customerId.toString(),
-        shopOwnerId: shop?.ownerId?.toString(),
-        status: order.status,
-        previousStatus,
-        deliveryMethod: order.deliveryMethod,
-        actorId: auth.admin.id,
-      });
-
+      await logAdminAction({ admin: auth.admin, action: "order.release_escrow", targetType: "order", targetId: order.id, targetLabel: order.escrow?.reference || order.id, details: { note, amount: Number(order.total) } });
       return NextResponse.json({ success: true });
     }
 
     if (action === "add_note") {
-      order.adminNotes = typeof note === "string" ? note : "";
-      await order.save();
-
-      await logAdminAction({
-        admin: auth.admin,
-        action: "order.add_note",
-        targetType: "order",
-        targetId: order._id.toString(),
-        targetLabel: order.escrow?.reference || order._id.toString(),
-        details: { note },
-      });
-
+      const adminNotes = typeof note === "string" ? note : "";
+      await prisma.order.update({ where: { id: order.id }, data: { adminNotes } });
+      await logAdminAction({ admin: auth.admin, action: "order.add_note", targetType: "order", targetId: order.id, targetLabel: order.escrow?.reference || order.id, details: { note: adminNotes } });
       return NextResponse.json({ success: true });
     }
-
     return NextResponse.json({ error: "Invalid action" }, { status: 400 });
   } catch (error) {
     console.error("Admin transactions PUT error:", error);

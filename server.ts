@@ -3,9 +3,10 @@ import { parse } from "url";
 import next from "next";
 import { Server } from "socket.io";
 import dotenv from "dotenv";
-import mongoose from "mongoose";
 import { getSessionUserFromToken } from "./src/lib/session";
-import { Chat } from "./src/models/Message";
+import { prisma } from "./src/lib/prisma";
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 dotenv.config({ path: ".env", override: true });
 
@@ -96,10 +97,10 @@ app.prepare().then(() => {
 
     socket.on("join_chat", async (chatId: string) => {
       const userId = socket.data.userId as string;
-      if (typeof chatId !== "string" || !mongoose.isValidObjectId(chatId)) return;
+      if (typeof chatId !== "string" || !UUID_PATTERN.test(chatId)) return;
 
       try {
-        const chat = await Chat.exists({ _id: chatId, participants: userId, isActive: true });
+        const chat = await prisma.chat.findFirst({ where: { id: chatId, participants: { some: { userId } }, isActive: true }, select: { id: true } });
         if (!chat) return;
         const alreadyInRoom = socket.rooms.has(chatId);
         socket.join(chatId);
@@ -151,20 +152,19 @@ app.prepare().then(() => {
         !data ||
         data.senderId !== userId ||
         typeof data.chatId !== "string" ||
-        !mongoose.isValidObjectId(data.chatId) ||
+        !UUID_PATTERN.test(data.chatId) ||
         typeof data.content !== "string"
       ) return;
 
       try {
-        const chat = await Chat.findOne({
-          _id: data.chatId,
-          participants: userId,
-          isActive: true,
-        }).select("participants").lean();
+        const chat = await prisma.chat.findFirst({
+          where: { id: data.chatId, participants: { some: { userId } }, isActive: true },
+          include: { participants: { select: { userId: true } } },
+        });
         if (!chat) return;
 
         const recipients = chat.participants
-          .map((participant) => String(participant))
+          .map((participant) => participant.userId)
           .filter((participantId) => participantId !== userId);
         const message = { ...data, senderId: userId, recipientIds: recipients };
 

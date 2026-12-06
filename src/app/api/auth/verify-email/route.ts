@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
+import { prisma } from "@/lib/prisma";
 import { hashEmailToken } from "@/lib/authTokens";
 import { setSessionCookie } from "@/lib/session";
-import User from "@/models/User";
+import { toClientUser } from "@/lib/authUser";
 
 export async function POST(request: NextRequest) {
   try {
@@ -11,30 +11,36 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "This link is not valid." }, { status: 400 });
     }
 
-    await connectToDatabase();
-    const user = await User.findOneAndUpdate(
-      { emailVerificationTokenHash: hashEmailToken(token), emailVerificationExpires: { $gt: new Date() } },
-      {
-        $set: { emailVerified: true },
-        $unset: { emailVerificationTokenHash: 1, emailVerificationExpires: 1, emailVerificationSentAt: 1 },
-      },
-      { new: true }
-    ).lean();
+    const now = new Date();
+    const user = await prisma.$transaction(async (tx) => {
+      const authToken = await tx.authToken.findFirst({
+        where: {
+          tokenHash: hashEmailToken(token),
+          purpose: "EmailVerification",
+          consumedAt: null,
+          expiresAt: { gt: now },
+        },
+      });
+      if (!authToken) return null;
+
+      const claimed = await tx.authToken.updateMany({
+        where: { id: authToken.id, consumedAt: null, expiresAt: { gt: now } },
+        data: { consumedAt: now },
+      });
+      if (claimed.count !== 1) return null;
+
+      return tx.user.update({
+        where: { id: authToken.userId },
+        data: { emailVerifiedAt: now, emailVerificationSentAt: null },
+      });
+    });
 
     if (!user) {
       return NextResponse.json({ error: "This link has expired or was already used." }, { status: 400 });
     }
 
-    const response = NextResponse.json({
-      user: {
-        id: user._id.toString(), email: user.email, firstName: user.firstName, lastName: user.lastName,
-        role: user.role, isVerified: user.isVerified, location: user.location, phone: user.phone,
-        defaultAddress: user.defaultAddress, authProvider: user.authProvider || "email",
-        bio: user.bio, avatar: user.avatar, createdAt: user.createdAt?.toISOString?.() || "",
-        updatedAt: user.updatedAt?.toISOString?.() || "",
-      },
-    });
-    setSessionCookie(request, response, user._id.toString());
+    const response = NextResponse.json({ user: toClientUser(user) });
+    setSessionCookie(request, response, user.id);
     return response;
   } catch (error) {
     console.error("Verify email error:", error);

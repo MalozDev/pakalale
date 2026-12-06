@@ -1,24 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
-import mongoose from "mongoose";
 import cloudinary from "@/lib/cloudinary";
-import { connectToDatabase } from "@/lib/mongodb";
+import { prisma } from "@/lib/prisma";
 import { getSessionUser } from "@/lib/session";
-import Shop from "@/models/Shop";
 
-function collectShopDocUrls(docs?: {
-  businessLicense?: string;
-  taxCertificate?: string;
-  nationalId?: string;
-  other?: string[];
-}): string[] {
-  if (!docs) return [];
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function collectShopDocUrls(value: unknown): string[] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+  const docs = value as Record<string, unknown>;
   const urls: string[] = [];
-  if (docs.businessLicense) urls.push(docs.businessLicense);
-  if (docs.taxCertificate) urls.push(docs.taxCertificate);
-  if (docs.nationalId) urls.push(docs.nationalId);
+  for (const key of ["businessLicense", "taxCertificate", "nationalId"]) {
+    if (typeof docs[key] === "string" && docs[key]) urls.push(docs[key] as string);
+  }
   if (Array.isArray(docs.other)) {
     for (const u of docs.other) {
-      if (u) urls.push(u);
+      if (typeof u === "string" && u) urls.push(u);
     }
   }
   return urls;
@@ -254,19 +250,19 @@ export async function GET(request: NextRequest) {
     const docUrl = searchParams.get("url");
     const download = searchParams.get("download") === "1";
 
-    if (!shopId || !docUrl || !mongoose.isValidObjectId(shopId)) {
+    if (!shopId || !docUrl || !UUID_PATTERN.test(shopId)) {
       return NextResponse.json({ error: "Valid shopId and url are required" }, { status: 400 });
     }
 
-    await connectToDatabase();
-    const shop = await Shop.findById(shopId)
-      .select("ownerId verificationDocuments")
-      .lean();
+    const shop = await prisma.shop.findUnique({
+      where: { id: shopId },
+      select: { ownerId: true, verificationDocuments: true },
+    });
     if (!shop) {
       return NextResponse.json({ error: "Shop not found" }, { status: 404 });
     }
 
-    const isOwner = shop.ownerId.toString() === session.id;
+    const isOwner = shop.ownerId === session.id;
     if (session.role !== "admin" && !isOwner) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }

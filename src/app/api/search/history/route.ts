@@ -1,35 +1,36 @@
-import mongoose from "mongoose";
 import { NextRequest, NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
-import SearchHistory from "@/models/SearchHistory";
+import { prisma } from "@/lib/prisma";
+import { getSessionUser } from "@/lib/session";
 import { getCached, setCache, invalidateCache } from "@/lib/cache";
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export async function GET(request: NextRequest) {
   try {
-    await connectToDatabase();
+    const session = await getSessionUser(request);
+    if (!session) return NextResponse.json({ error: "Please sign in" }, { status: 401 });
     const { searchParams } = new URL(request.url);
-    const userId = searchParams.get("userId");
-    const limit = parseInt(searchParams.get("limit") || "20");
-
-    if (!userId) {
-      return NextResponse.json({ error: "userId is required" }, { status: 400 });
-    }
+    const userId = session.id;
+    const requestedLimit = Number.parseInt(searchParams.get("limit") || "20", 10);
+    const limit = Number.isFinite(requestedLimit) ? Math.min(100, Math.max(1, requestedLimit)) : 20;
 
     const cacheKey = `searchhistory:${userId}:${limit}`;
     const cached = getCached(cacheKey);
     if (cached) return NextResponse.json(cached);
 
-    const history = await SearchHistory.find({ userId: new mongoose.Types.ObjectId(userId) })
-      .sort({ timestamp: -1 })
-      .limit(limit)
-      .lean();
+    const history = await prisma.searchHistory.findMany({
+      where: { userId },
+      orderBy: { timestamp: "desc" },
+      take: limit,
+      include: { location: { select: { slug: true } } },
+    });
 
     const result = {
       history: history.map((h) => ({
-        id: h._id.toString(),
+        id: h.id,
         query: h.query,
         resultCount: h.resultCount,
-        locationId: h.locationId,
+        locationId: h.location?.slug || h.locationId,
         timestamp: h.timestamp,
       })),
     };
@@ -43,25 +44,35 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
-    await connectToDatabase();
+    const session = await getSessionUser(request);
+    if (!session) return NextResponse.json({ error: "Please sign in" }, { status: 401 });
     const body = await request.json();
     const { userId, query, resultCount, locationId } = body;
 
-    if (!userId || !query) {
+    if (userId && userId !== session.id) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    if (typeof query !== "string" || !query.trim()) {
       return NextResponse.json({ error: "userId and query are required" }, { status: 400 });
     }
 
-    const record = await SearchHistory.create({
-      userId: new mongoose.Types.ObjectId(userId),
-      query,
-      resultCount: resultCount || 0,
-      locationId,
+    const location = typeof locationId === "string"
+      ? await prisma.location.findFirst({
+          where: { OR: [{ slug: locationId }, ...(UUID_PATTERN.test(locationId) ? [{ id: locationId }] : [])] },
+          select: { id: true },
+        })
+      : null;
+    const record = await prisma.searchHistory.create({
+      data: {
+        userId: session.id,
+        query: query.trim(),
+        resultCount: Number.isInteger(resultCount) && resultCount >= 0 ? resultCount : 0,
+        locationId: location?.id,
+      },
     });
 
-    invalidateCache(`searchhistory:${userId}`);
+    invalidateCache(`searchhistory:${session.id}`);
     invalidateCache("trending:");
 
-    return NextResponse.json({ id: record._id.toString() }, { status: 201 });
+    return NextResponse.json({ id: record.id }, { status: 201 });
   } catch (error) {
     console.error("Search History POST error:", error);
     return NextResponse.json({ error: "Failed to record search" }, { status: 500 });
@@ -70,15 +81,15 @@ export async function POST(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   try {
-    await connectToDatabase();
+    const session = await getSessionUser(request);
+    if (!session) return NextResponse.json({ error: "Please sign in" }, { status: 401 });
     const { searchParams } = new URL(request.url);
     const userId = searchParams.get("userId");
 
-    if (!userId) {
-      return NextResponse.json({ error: "userId is required" }, { status: 400 });
-    }
+    if (userId && userId !== session.id) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
 
-    await SearchHistory.deleteMany({ userId: new mongoose.Types.ObjectId(userId) });
+    await prisma.searchHistory.deleteMany({ where: { userId: session.id } });
+    invalidateCache(`searchhistory:${session.id}`);
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error("Search History DELETE error:", error);

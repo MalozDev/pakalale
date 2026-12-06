@@ -10,7 +10,7 @@ Route groups in parentheses, such as `(dashboard)`, organize the source files an
 | --- | --- |
 | `/` | Landing page with an introduction to Pakalale, market locations, and shop/product statistics. |
 | `/login` | Sign in and route users to the area for their account role. |
-| `/signup` | Register as a customer or shop owner. |
+| `/signup` | Register as a customer or shop owner. Shop owners select an active market location through province → cluster → location selectors. |
 | `/forgot-password` | Display the password-reset form. |
 
 ### Customer Pages
@@ -50,7 +50,10 @@ Route groups in parentheses, such as `(dashboard)`, organize the source files an
 | Route | Purpose |
 | --- | --- |
 | `/admin` | Platform overview with user, shop, product, and messaging statistics. |
+| `/admin/locations` | Manage the province → cluster → market-location tree and review location activity. |
 | `/admin/shops` | Search shops and review verification status and documents. |
 | `/admin/users` | Search and manage users by role. |
+
+Location hierarchy is enforced in both the admin API and PostgreSQL: provinces are roots, clusters belong to provinces, and shop locations belong to clusters. Shop registration accepts only active market locations whose cluster and province are also active.
 
 > Note: Shop sales and deal-history pages summarize deal conversations, while `/shop/orders` uses the separate orders flow.

@@ -22,6 +22,7 @@ import OrderPaymentBadge from "@/components/orders/OrderPaymentBadge";
 import PickupJourney from "@/components/orders/PickupJourney";
 import { Button } from "@/components/ui/button";
 import { formatKwacha } from "@/lib/product";
+import { DELIVERY_INTEGRATION_ENABLED } from "@/lib/delivery/config";
 import {
   canCancelOrder,
   canTrackCourier,
@@ -87,7 +88,8 @@ interface ShopOrder {
   };
   customerLocation?: { lat: number; lng: number; updatedAt?: string };
   customerDistanceKm?: number;
-  customerEtaMinutes?: number;
+  customerSpeedKmh?: number | null;
+  customerEtaMinutes?: number | null;
 }
 
 interface ShopDetails {
@@ -172,8 +174,19 @@ export default function ShopOrdersPage() {
           setError(cause instanceof Error ? cause.message : "Could not refresh orders");
         });
     };
+    const handlePickupLocationUpdated = () => {
+      void getShopOrders(user.id)
+        .then(setOrders)
+        .catch((cause: unknown) => {
+          setError(cause instanceof Error ? cause.message : "Could not refresh pickup location");
+        });
+    };
     window.addEventListener("order-status-changed", handleOrderStatusChanged);
-    return () => window.removeEventListener("order-status-changed", handleOrderStatusChanged);
+    window.addEventListener("pickup-location-updated", handlePickupLocationUpdated);
+    return () => {
+      window.removeEventListener("order-status-changed", handleOrderStatusChanged);
+      window.removeEventListener("pickup-location-updated", handlePickupLocationUpdated);
+    };
   }, [user?.id]);
 
   const refreshOrders = async () => {
@@ -321,7 +334,7 @@ export default function ShopOrdersPage() {
         <div className="flex items-center justify-between gap-3">
           <div>
             <h1 className="flex items-center gap-2 text-lg font-bold"><Package className="h-5 w-5 text-brand" /> Orders</h1>
-            <p className="mt-0.5 text-xs text-muted-foreground">Confirm, hand to the courier, and track every sale</p>
+            <p className="mt-0.5 text-xs text-muted-foreground">Confirm orders, coordinate pickup, and track each sale</p>
           </div>
           <Button type="button" variant="outline" size="sm" disabled={refreshing} onClick={refreshOrders}>
             {refreshing ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}<span className="ml-1.5">Refresh</span>
@@ -375,12 +388,15 @@ export default function ShopOrdersPage() {
           filteredOrders.map((order) => {
             const customer = customerFields(order.customerId);
             const status = normalizeOrderStatus(order.status);
-            const next = nextShopStatus(order.status, order.deliveryMethod);
+            const next = DELIVERY_INTEGRATION_ENABLED || order.deliveryMethod === "pickup"
+              ? nextShopStatus(order.status, order.deliveryMethod)
+              : null;
             const isPickup = order.deliveryMethod === "pickup";
             const isYango = order.deliveryMethod === "yango";
-            const showAgentForm = !isPickup && ["agent_assigned", "delivery_in_progress"].includes(status);
-            const trackerVisible = !isPickup && canTrackCourier(order.status) && Boolean(order.delivery?.externalId);
+            const showAgentForm = DELIVERY_INTEGRATION_ENABLED && !isPickup && ["agent_assigned", "delivery_in_progress"].includes(status);
+            const trackerVisible = DELIVERY_INTEGRATION_ENABLED && !isPickup && canTrackCourier(order.status) && Boolean(order.delivery?.externalId);
             const canRetryBooking =
+              DELIVERY_INTEGRATION_ENABLED &&
               isYango &&
               status === "approved" &&
               !order.delivery?.externalId &&
@@ -459,6 +475,7 @@ export default function ShopOrdersPage() {
                         }}
                         customerLocation={order.customerLocation}
                         customerDistanceKm={order.customerDistanceKm}
+                        customerSpeedKmh={order.customerSpeedKmh}
                         customerEtaMinutes={order.customerEtaMinutes}
                       />
                     )}

@@ -126,7 +126,6 @@ export interface MapLocationMarker {
   name: string;
   slug: string;
   status: string;
-  category: string;
   shopCount: number;
   activeUsers: number;
   physicalVisits: number;
@@ -136,7 +135,6 @@ export interface MapLocationMarker {
 
 const REGION_BOUNDS = {
   zambia: { label: "All Zambia", minLat: -18.2, maxLat: -8.2, minLng: 21.8, maxLng: 33.8 },
-  copperbelt: { label: "Copperbelt / CBU", minLat: -13.3, maxLat: -12.3, minLng: 27.6, maxLng: 28.8 },
   lusaka: { label: "Lusaka Metro", minLat: -15.65, maxLat: -15.2, minLng: 28.1, maxLng: 28.55 },
 };
 
@@ -213,7 +211,7 @@ export function ZambiaLocationMap({
         {region === "zambia" && (
           <>
             <span className="absolute left-[53%] top-[44%] text-[10px] font-medium text-muted-foreground/60 pointer-events-none">
-              Copperbelt
+              Lusaka
             </span>
             <span className="absolute left-[54%] top-[71%] text-[10px] font-medium text-muted-foreground/60 pointer-events-none">
               Lusaka
@@ -225,7 +223,8 @@ export function ZambiaLocationMap({
           const { x, y, inView } = project(loc.coordinates.lat, loc.coordinates.lng);
           if (!inView) return null;
           const isSelected = selectedSlug === loc.slug;
-          const isCbu = loc.slug === "cbu";
+          // CBU slug removed - only CBD hierarchy remains
+const isCbu = false;
           const color =
             loc.status === "active"
               ? "bg-emerald-500 ring-emerald-500/30"
@@ -258,7 +257,7 @@ export function ZambiaLocationMap({
                     : "bg-card/95 text-foreground border border-border"
                 }`}
               >
-                {loc.slug === "cbu" ? "CBU Campus" : loc.name}
+                loc.name
               </span>
             </button>
           );

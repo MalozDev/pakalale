@@ -13,6 +13,7 @@ import PickupJourney from "@/components/orders/PickupJourney";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { formatKwacha } from "@/lib/product";
+import { DELIVERY_INTEGRATION_ENABLED } from "@/lib/delivery/config";
 import {
   canCancelOrder,
   canTrackCourier,
@@ -21,8 +22,6 @@ import {
   orderStatusHeaderClass,
   orderStatusLabel,
   orderStatusPillClass,
-  ORDER_STATUSES,
-  ORDER_STATUS_LABELS,
 } from "@/lib/orderStatus";
 import { cn } from "@/lib/utils";
 import { useAuthStore } from "@/store/authStore";
@@ -100,7 +99,8 @@ interface CustomerOrder {
   };
   customerLocation?: { lat: number; lng: number; updatedAt?: string };
   customerDistanceKm?: number;
-  customerEtaMinutes?: number;
+  customerSpeedKmh?: number | null;
+  customerEtaMinutes?: number | null;
 }
 
 const deliveryLabel: Record<string, string> = {
@@ -186,8 +186,17 @@ export default function CustomerOrdersPage() {
         setError(cause instanceof Error ? cause.message : "Could not refresh orders");
       });
     };
+    const handlePickupLocationUpdated = () => {
+      void loadOrders().catch((cause: unknown) => {
+        setError(cause instanceof Error ? cause.message : "Could not refresh pickup location");
+      });
+    };
     window.addEventListener("order-status-changed", handleOrderStatusChanged);
-    return () => window.removeEventListener("order-status-changed", handleOrderStatusChanged);
+    window.addEventListener("pickup-location-updated", handlePickupLocationUpdated);
+    return () => {
+      window.removeEventListener("order-status-changed", handleOrderStatusChanged);
+      window.removeEventListener("pickup-location-updated", handlePickupLocationUpdated);
+    };
   }, [loadOrders]);
 
   const filteredOrders = orders.filter((order) => {
@@ -358,7 +367,7 @@ export default function CustomerOrdersPage() {
             <Package className="h-5 w-5 text-brand" /> My Orders
           </h1>
           <p className="mt-0.5 text-xs text-muted-foreground">
-            Follow the courier, collect in store, and confirm receipt
+            Track order progress, coordinate pickup, and confirm collection
           </p>
         </div>
 
@@ -421,7 +430,7 @@ export default function CustomerOrdersPage() {
             const isPickup = order.deliveryMethod === "pickup";
             const canConfirm = customerCanConfirmCompletion(order.status);
             const canCancel = canCancelOrder(order.status);
-            const trackerVisible = !isPickup && canTrackCourier(order.status) && Boolean(order.delivery?.externalId);
+            const trackerVisible = DELIVERY_INTEGRATION_ENABLED && !isPickup && canTrackCourier(order.status) && Boolean(order.delivery?.externalId);
             return (
               <article key={order.id} className="overflow-hidden rounded-xl border border-border bg-card">
                 <div className={`flex flex-wrap items-start justify-between gap-3 border-b p-4 ${orderStatusHeaderClass(order.status)}`}>
@@ -536,6 +545,10 @@ export default function CustomerOrdersPage() {
                       role="customer"
                       status={status}
                       shop={shop}
+                      customerLocation={order.customerLocation}
+                      customerDistanceKm={order.customerDistanceKm}
+                      customerSpeedKmh={order.customerSpeedKmh}
+                      customerEtaMinutes={order.customerEtaMinutes}
                       onShared={loadOrders}
                     />
                   )}

@@ -1,36 +1,35 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
-import Notification from "@/models/Notification";
+import { prisma } from "@/lib/prisma";
+import { getSessionUser } from "@/lib/session";
 import { getCached, setCache, invalidateCache } from "@/lib/cache";
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export async function GET(request: NextRequest) {
   try {
-    await connectToDatabase();
-    const { searchParams } = new URL(request.url);
-
-    const userId = searchParams.get("userId");
-    if (!userId) {
-      return NextResponse.json({ error: "userId is required" }, { status: 400 });
-    }
+    const session = await getSessionUser(request);
+    if (!session) return NextResponse.json({ error: "Please sign in" }, { status: 401 });
+    const userId = session.id;
 
     const cacheKey = `notif:${userId}`;
     const cached = getCached(cacheKey);
     if (cached) return NextResponse.json(cached);
 
     const [notifications, unreadCount] = await Promise.all([
-      Notification.find({ userId })
-        .sort({ createdAt: -1 })
-        .limit(50)
-        .select("userId type title message isRead actionUrl createdAt")
-        .lean(),
-      Notification.countDocuments({ userId, isRead: false }),
+      prisma.notification.findMany({
+        where: { userId },
+        orderBy: { createdAt: "desc" },
+        take: 50,
+        select: { id: true, userId: true, type: true, title: true, message: true, isRead: true, actionUrl: true, createdAt: true },
+      }),
+      prisma.notification.count({ where: { userId, isRead: false } }),
     ]);
 
     const result = {
       notifications: notifications.map((n) => ({
-        id: n._id.toString(),
-        userId: n.userId.toString(),
-        type: n.type,
+        id: n.id,
+        userId: n.userId,
+        type: n.type.toLowerCase(),
         title: n.title,
         message: n.message,
         isRead: n.isRead,
@@ -49,19 +48,26 @@ export async function GET(request: NextRequest) {
 
 export async function PUT(request: NextRequest) {
   try {
-    await connectToDatabase();
+    const session = await getSessionUser(request);
+    if (!session) return NextResponse.json({ error: "Please sign in" }, { status: 401 });
     const body = await request.json();
-    const { userId, action } = body;
+    const { action } = body;
 
-    if (action === "markAllRead" && userId) {
-      await Notification.updateMany({ userId, isRead: false }, { isRead: true });
-      invalidateCache(`notif:${userId}`);
+    if (action === "markAllRead") {
+      await prisma.notification.updateMany({ where: { userId: session.id, isRead: false }, data: { isRead: true } });
+      invalidateCache(`notif:${session.id}`);
       return NextResponse.json({ success: true });
     }
 
     if (body.id) {
-      await Notification.findByIdAndUpdate(body.id, { isRead: body.isRead ?? true });
-      if (userId) invalidateCache(`notif:${userId}`);
+      if (typeof body.id !== "string" || !UUID_PATTERN.test(body.id)) {
+        return NextResponse.json({ error: "Invalid notification ID" }, { status: 400 });
+      }
+      await prisma.notification.updateMany({
+        where: { id: body.id, userId: session.id },
+        data: { isRead: body.isRead ?? true },
+      });
+      invalidateCache(`notif:${session.id}`);
       return NextResponse.json({ success: true });
     }
 
@@ -74,11 +80,16 @@ export async function PUT(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   try {
-    await connectToDatabase();
+    const session = await getSessionUser(request);
+    if (!session) return NextResponse.json({ error: "Please sign in" }, { status: 401 });
     const body = await request.json();
 
     if (body.id) {
-      await Notification.findByIdAndDelete(body.id);
+      if (typeof body.id !== "string" || !UUID_PATTERN.test(body.id)) {
+        return NextResponse.json({ error: "Invalid notification ID" }, { status: 400 });
+      }
+      await prisma.notification.deleteMany({ where: { id: body.id, userId: session.id } });
+      invalidateCache(`notif:${session.id}`);
       return NextResponse.json({ success: true });
     }
 

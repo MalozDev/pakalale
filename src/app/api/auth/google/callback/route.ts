@@ -1,10 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectToDatabase } from "@/lib/mongodb";
+import { prisma } from "@/lib/prisma";
 import { appUrl } from "@/lib/email";
 import { GOOGLE_STATE_COOKIE, type GoogleProfile, type GoogleState, exchangeGoogleCode, googleConfig } from "@/lib/google";
-import { createNotification } from "@/lib/notifications";
 import { cookieOptions, setSessionCookie } from "@/lib/session";
-import User from "@/models/User";
+import { normalizeEmail } from "@/lib/authTokens";
 
 function readState(request: NextRequest): GoogleState | null {
   try {
@@ -16,44 +15,52 @@ function readState(request: NextRequest): GoogleState | null {
 }
 
 async function accountFor(profile: GoogleProfile, intent: GoogleState["intent"]) {
-  const byGoogle = await User.findOne({ googleId: profile.sub });
-  if (byGoogle) {
-    if (intent === "signup" && byGoogle.role !== "customer") throw new Error("google_account_type_exists");
-    return byGoogle;
-  }
+  return prisma.$transaction(async (tx) => {
+    const byGoogle = await tx.user.findUnique({ where: { googleId: profile.sub } });
+    if (byGoogle) {
+      if (intent === "signup" && byGoogle.role !== "Customer") throw new Error("google_account_type_exists");
+      return byGoogle;
+    }
 
-  const byEmail = await User.findOne({ email: profile.email });
-  if (byEmail) {
-    if (byEmail.emailVerified === false) throw new Error("google_email_needs_verification");
-    if (intent === "signup" && byEmail.role !== "customer") throw new Error("google_account_type_exists");
-    const update: { $set: Record<string, unknown>; $unset?: Record<string, 1> } = {
-      $set: { googleId: profile.sub, emailVerified: true, authProvider: "google" },
-    };
-    if (!byEmail.avatar && profile.picture) update.$set.avatar = profile.picture;
-    const linked = await User.findByIdAndUpdate(byEmail._id, update, { new: true });
-    return linked;
-  }
+    const email = normalizeEmail(profile.email);
+    const byEmail = await tx.user.findUnique({ where: { email } });
+    if (byEmail) {
+      if (!byEmail.emailVerifiedAt) throw new Error("google_email_needs_verification");
+      if (intent === "signup" && byEmail.role !== "Customer") throw new Error("google_account_type_exists");
+      return tx.user.update({
+        where: { id: byEmail.id },
+        data: {
+          googleId: profile.sub,
+          authProvider: "google",
+          ...(byEmail.avatarUrl || !profile.picture ? {} : { avatarUrl: profile.picture }),
+        },
+      });
+    }
 
-  const [firstName, ...lastParts] = (profile.name || profile.email.split("@")[0]).split(" ");
-  const user = await User.create({
-    email: profile.email,
-    googleId: profile.sub,
-    authProvider: "google",
-    firstName: profile.givenName || firstName,
-    lastName: profile.familyName || lastParts.join(" "),
-    avatar: profile.picture,
-    role: "customer",
-    isVerified: false,
-    emailVerified: true,
+    const [firstName, ...lastParts] = (profile.name || email.split("@")[0]).split(" ");
+    const user = await tx.user.create({
+      data: {
+        email,
+        googleId: profile.sub,
+        authProvider: "google",
+        firstName: profile.givenName || firstName,
+        lastName: profile.familyName || lastParts.join(" "),
+        avatarUrl: profile.picture,
+        role: "Customer",
+        emailVerifiedAt: new Date(),
+      },
+    });
+    await tx.notification.create({
+      data: {
+        userId: user.id,
+        type: "System",
+        title: "Welcome to Pakalale!",
+        message: `Hey ${user.firstName}! Start by browsing shops and products.`,
+        actionUrl: "/customer",
+      },
+    });
+    return user;
   });
-  await createNotification({
-    userId: user._id.toString(),
-    type: "system",
-    title: "Welcome to Pakalale!",
-    message: `Hey ${user.firstName}! Start by browsing shops and products.`,
-    actionUrl: "/customer",
-  }).catch((error) => console.error("Welcome notification failed:", error));
-  return user;
 }
 
 export async function GET(request: NextRequest) {
@@ -79,14 +86,13 @@ export async function GET(request: NextRequest) {
   try {
     const profile = await exchangeGoogleCode(request, config, code, state);
     if (!profile.emailVerified) return finish("error=google_unverified");
-    await connectToDatabase();
     const user = await accountFor(profile, state.intent || "signin");
     if (!user) return finish("error=google_failed");
 
     const query = new URLSearchParams({ google: "done" });
     if (state.next) query.set("next", state.next);
     const response = finish(query.toString());
-    setSessionCookie(request, response, user._id.toString());
+    setSessionCookie(request, response, user.id);
     return response;
   } catch (error) {
     console.error("Google sign-in error:", error);

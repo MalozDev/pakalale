@@ -1,16 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import bcrypt from "bcryptjs";
-import { connectToDatabase } from "@/lib/mongodb";
-import User from "@/models/User";
-import Shop from "@/models/Shop";
+import { prisma } from "@/lib/prisma";
 import { invalidateCache } from "@/lib/cache";
 import { createEmailToken, normalizeEmail, MIN_PASSWORD_LENGTH, EMAIL_PATTERN } from "@/lib/authTokens";
 import { appUrl, emailVerificationEnabled, sendVerificationEmail } from "@/lib/email";
 import { safeNextPath } from "@/lib/authRedirect";
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 export async function POST(request: NextRequest) {
   try {
-    await connectToDatabase();
     const body = await request.json();
     const { password, firstName, lastName, role, phone, location, shop } = body;
     const email = normalizeEmail(body.email);
@@ -21,12 +20,25 @@ export async function POST(request: NextRequest) {
     if (!email || typeof password !== "string" || !firstName || !lastName || !["customer", "shop_owner"].includes(role)) {
       return NextResponse.json({ error: "All fields are required" }, { status: 400 });
     }
+    if (
+      role === "shop_owner" &&
+      (!shop ||
+        typeof shop !== "object" ||
+        typeof shop.name !== "string" ||
+        !shop.name.trim() ||
+        typeof shop.description !== "string" ||
+        !shop.description.trim() ||
+        typeof shop.locationId !== "string" ||
+        !shop.locationId.trim())
+    ) {
+      return NextResponse.json({ error: "Shop name, description, and a marketplace location are required" }, { status: 400 });
+    }
 
     if (password.length < MIN_PASSWORD_LENGTH) {
       return NextResponse.json({ error: `Password must be at least ${MIN_PASSWORD_LENGTH} characters` }, { status: 400 });
     }
 
-    const existingUser = await User.findOne({ email });
+    const existingUser = await prisma.user.findUnique({ where: { email }, select: { id: true } });
     if (existingUser) {
       return NextResponse.json({ error: "Email already registered" }, { status: 409 });
     }
@@ -35,74 +47,117 @@ export async function POST(request: NextRequest) {
 
     const verificationRequired = emailVerificationEnabled();
     const verification = verificationRequired ? createEmailToken() : null;
-    const user = await User.create({
-      email,
-      password: hashedPassword,
-      firstName,
-      lastName,
-      role,
-      phone: phone || "",
-      location: location || "",
-      authProvider: "email",
-      isVerified: false,
-      emailVerified: !verificationRequired,
-      ...(verification && {
-        emailVerificationTokenHash: verification.hash,
-        emailVerificationExpires: new Date(Date.now() + 24 * 60 * 60_000),
-        emailVerificationSentAt: new Date(),
-      }),
+    const now = new Date();
+    const result = await prisma.$transaction(async (tx) => {
+      const user = await tx.user.create({
+        data: {
+          email,
+          passwordHash: hashedPassword,
+          firstName,
+          lastName,
+          role: role === "shop_owner" ? "ShopOwner" : "Customer",
+          phone: typeof phone === "string" ? phone : "",
+          location: typeof location === "string" ? location : "",
+          authProvider: "email",
+          emailVerifiedAt: verificationRequired ? null : now,
+          ...(verification ? { emailVerificationSentAt: now } : {}),
+        },
+      });
+
+      if (verification) {
+        await tx.authToken.create({
+          data: {
+            userId: user.id,
+            purpose: "EmailVerification",
+            tokenHash: verification.hash,
+            expiresAt: new Date(now.getTime() + 24 * 60 * 60_000),
+          },
+        });
+      }
+
+      let shopData: { id: string; name: string } | null = null;
+      if (role === "shop_owner" && shop) {
+        const requestedLocation = typeof shop.locationId === "string" ? shop.locationId.trim() : "";
+        const locationRecord = requestedLocation
+          ? await tx.location.findFirst({
+              where: {
+                OR: [
+                  { slug: requestedLocation },
+                  ...(UUID_PATTERN.test(requestedLocation) ? [{ id: requestedLocation }] : []),
+                ],
+              },
+              include: { parent: { include: { parent: true } } },
+            })
+          : null;
+        if (
+          !locationRecord ||
+          locationRecord.locationType !== "Area" ||
+          locationRecord.status !== "Active" ||
+          locationRecord.parent?.locationType !== "Cluster" ||
+          locationRecord.parent.status !== "Active" ||
+          locationRecord.parent.parent?.locationType !== "Province" ||
+          locationRecord.parent.parent.status !== "Active"
+        ) {
+          throw new Error("registration_location_invalid");
+        }
+
+        const createdShop = await tx.shop.create({
+          data: {
+            name: shop.name.trim(),
+            description: shop.description,
+            ownerId: user.id,
+            locationId: locationRecord?.id,
+            status: "Pending",
+            contactPhone: typeof phone === "string" ? phone : "",
+            contactEmail: email,
+            contactWhatsapp: typeof phone === "string" ? phone : null,
+            specialties: Array.isArray(shop.specialties)
+              ? shop.specialties.filter((value: unknown): value is string => typeof value === "string")
+              : [],
+          },
+          select: { id: true, name: true },
+        });
+        shopData = createdShop;
+      }
+
+      if (role === "customer") {
+        await tx.notification.createMany({
+          data: [
+            {
+              userId: user.id,
+              type: "System",
+              title: "Welcome to Pakalale!",
+              message: `Hey ${firstName}! Start by browsing shops near you or searching for products. Tap the search bar to get started.`,
+              actionUrl: "/customer",
+            },
+            {
+              userId: user.id,
+              type: "Shop",
+              title: "Discover Nearby Shops",
+              message: "Browse verified shops in your area. Find the best deals on products you love.",
+              actionUrl: "/customer/locations",
+            },
+          ],
+        });
+      } else {
+        await tx.notification.create({
+          data: {
+            userId: user.id,
+            type: "System",
+            title: "Shop Owner Welcome!",
+            message: `Welcome ${firstName}! Your shop is being reviewed. You'll be notified once verified. Start adding products right away.`,
+            actionUrl: "/shop",
+          },
+        });
+      }
+
+      return { user, shopData };
     });
 
-    // If shop owner, create the shop (not verified by default)
-    let shopData = null;
-    if (role === "shop_owner" && shop) {
-      // Ensure locationId is set; default to first available location if not provided
-      const locationId = shop.locationId || "";
-      shopData = await Shop.create({
-        name: shop.name,
-        description: shop.description,
-        ownerId: user._id,
-        locationId,
-        status: "pending", // NOT verified by default
-        contact: {
-          phone: phone || "",
-          email: email,
-          whatsapp: phone || "",
-        },
-        specialties: shop.specialties || [],
-        hours: {},
-        images: [],
-        totalReviews: 0,
-      });
-      // Invalidate shops + locations cache so the new shop appears immediately
+    const { user, shopData } = result;
+    if (shopData) {
       invalidateCache("shops:");
       invalidateCache("loc:");
-    }
-
-    // Send welcome notification
-    const { createNotification } = await import("@/lib/notifications");
-    if (role === "customer") {
-      await createNotification({
-        userId: user._id.toString(),
-        type: "system",
-        title: "Welcome to Pakalale! 🎉",
-        message: `Hey ${firstName}! Start by browsing shops near you or searching for products. Tap the search bar to get started.`,
-        actionUrl: "/customer",
-      });
-      await createNotification({
-        userId: user._id.toString(),
-        type: "shop",
-        title: "Discover Nearby Shops",
-        message: "Browse verified shops in your area. Find the best deals on products you love.",
-        actionUrl: "/customer/locations",
-      });
-    } else if (role === "shop_owner") {
-      await createNotification({
-        userId: user._id.toString(),
-        type: "system",
-        title: "Shop Owner Welcome! 🏪",
-        message: `Welcome ${firstName}! Your shop is being reviewed. You'll be notified once verified. Start adding products right away.`,        actionUrl: "/shop",
-      });
     }
 
     if (verification) {
@@ -119,17 +174,23 @@ export async function POST(request: NextRequest) {
         message: "Account created successfully",
         verificationRequired,
         user: {
-          id: user._id.toString(),
+          id: user.id,
           email: user.email,
           firstName: user.firstName,
           lastName: user.lastName,
           role: user.role,
         },
-        shop: shopData ? { id: shopData._id.toString(), name: shopData.name } : null,
+        shop: shopData ? { id: shopData.id, name: shopData.name } : null,
       },
       { status: 201 }
     );
   } catch (error) {
+    if (error instanceof Error && error.message === "registration_location_invalid") {
+      return NextResponse.json({ error: "Select an active location under a cluster and province" }, { status: 400 });
+    }
+    if (error && typeof error === "object" && "code" in error && error.code === "P2002") {
+      return NextResponse.json({ error: "Email already registered" }, { status: 409 });
+    }
     console.error("Registration error:", error);
     return NextResponse.json({ error: "Internal server error" }, { status: 500 });
   }

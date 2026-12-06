@@ -1,0 +1,2 @@
+ALTER TABLE "users"
+  ADD COLUMN "active_seconds" INTEGER NOT NULL DEFAULT 0;

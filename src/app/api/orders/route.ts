@@ -1,11 +1,14 @@
-import { NextRequest, NextResponse } from "next/server";
 import crypto from "node:crypto";
-import mongoose from "mongoose";
-import { connectToDatabase } from "@/lib/mongodb";
+import { NextRequest, NextResponse } from "next/server";
+import { Prisma, type OrderStatus as DbOrderStatus } from "@prisma/client";
+import { prisma } from "@/lib/prisma";
 import { createNotification } from "@/lib/notifications";
 import { getSessionUser } from "@/lib/session";
+import { emitPickupLocationUpdated } from "@/lib/orderRealtime";
+import { clearPickupProximity, getPickupProximity, recordPickupLocation } from "@/lib/pickupProximity";
 import { cancelDelivery } from "@/lib/delivery";
-import { bookOrderCourier, bookingUpdateFields } from "@/lib/delivery/booking";
+import { bookOrderCourier } from "@/lib/delivery/booking";
+import { DELIVERY_INTEGRATION_ENABLED } from "@/lib/delivery/config";
 import {
   DEFAULT_ORIGIN,
   addressHash,
@@ -13,217 +16,268 @@ import {
   mockDropoff,
   verifyQuote,
 } from "@/lib/delivery/pricing";
-import { refundOrderPayment, settleOrderPayment } from "@/lib/escrow";
-import { emitOrderStatusChanged } from "@/lib/orderRealtime";
 import {
   canCancelOrder,
   isOrderStatus,
-  normalizeOrderStatus,
   type OrderStatus,
 } from "@/lib/orderStatus";
-import Order from "@/models/Order";
-import Product from "@/models/Product";
-import Review from "@/models/Review";
-import Shop from "@/models/Shop";
-import User from "@/models/User";
-import { FeedPost } from "@/models/FeedPost";
 
+// UUID pattern for validation
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+// Status mapping between DB and API
+const STATUS_TO_DB: Record<OrderStatus, DbOrderStatus> = {
+  order_placed: "OrderPlaced",
+  approved: "Approved",
+  agent_assigned: "AgentAssigned",
+  delivery_in_progress: "DeliveryInProgress",
+  delivered: "Delivered",
+  completed: "Completed",
+  cancelled: "Cancelled",
+};
+const STATUS_TO_API: Record<DbOrderStatus, OrderStatus> = {
+  OrderPlaced: "order_placed",
+  Approved: "approved",
+  AgentAssigned: "agent_assigned",
+  DeliveryInProgress: "delivery_in_progress",
+  Delivered: "delivered",
+  Completed: "completed",
+  Cancelled: "cancelled",
+};
+const DELIVERY_TO_API = { Yango: "yango", Indrive: "indrive", Pickup: "pickup" } as const;
+const PAYMENT_TO_API = { AirtelMoney: "airtel_money", Cash: "cash" } as const;
+const ESCROW_TO_API = { Held: "held", Released: "released", Refunded: "refunded", Cash: "cash", None: "none" } as const;
+const ORDER_INCLUDE = {
+  customer: { select: { id: true, firstName: true, lastName: true, email: true } },
+  shop: {
+    select: {
+      id: true,
+      name: true,
+      ownerId: true,
+      profileImageUrl: true,
+      locationId: true,
+      latitude: true,
+      longitude: true,
+      contactPhone: true,
+      location: { select: { slug: true } },
+    },
+  },
+  items: { include: { product: { select: { id: true, name: true, imagesUrl: true } } } },
+  delivery: true,
+  escrow: true,
+} satisfies Prisma.OrderInclude;
+type OrderWithRelations = Prisma.OrderGetPayload<{ include: typeof ORDER_INCLUDE }>;
+
+// Helper functions
 const notSignedIn = () => NextResponse.json({ error: "Please sign in" }, { status: 401 });
 const forbidden = () => NextResponse.json({ error: "You cannot access this order" }, { status: 403 });
+const transitionError = "That step is not available for this order any more";
 
-const TRANSITION_ERROR = "That step is not available for this order any more";
-
-function populateToStr(val: unknown): Record<string, unknown> | string {
-  if (!val) return "";
-  if (typeof val === "string") return val;
-  if (typeof val === "object" && val !== null && "_id" in val) {
-    const obj = val as Record<string, unknown>;
-    return { ...obj, id: String(obj._id) };
+function isValidOrderLine(line: unknown): line is { productId: string; quantity: number } {
+  if (typeof line !== "object" || line === null || !("productId" in line) || !("quantity" in line)) {
+    return false;
   }
-  return String(val);
+  return (
+    typeof line.productId === "string" &&
+    UUID_PATTERN.test(line.productId) &&
+    typeof line.quantity === "number" &&
+    Number.isInteger(line.quantity) &&
+    line.quantity >= 1
+  );
 }
 
-function trackingUrl(token?: string) {
-  if (!token) return undefined;
-  const base = process.env.NEXT_PUBLIC_APP_URL?.replace(/\/$/, "") || "";
-  return `${base}/track/${token}`;
-}
-
-/** What the customer is allowed to see about the person carrying the order. */
-function publicDeliveryAgent(agent: Record<string, unknown> | undefined) {
-  if (!agent) return undefined;
-  return {
-    name: agent.name,
-    phone: agent.phone,
-    vehicle: agent.vehicle,
-    plate: agent.plate,
-    location: agent.location,
-  };
-}
-
-function validCoords(value: unknown): value is { lat: number; lng: number } {
+function validCoords(value: unknown): value is { lat: number; lng: number; accuracy?: number } {
   if (!value || typeof value !== "object") return false;
-  const point = value as { lat?: unknown; lng?: unknown };
+  const point = value as { lat?: unknown; lng?: unknown; accuracy?: unknown };
   return (
     typeof point.lat === "number" &&
     typeof point.lng === "number" &&
     Number.isFinite(point.lat) &&
     Number.isFinite(point.lng) &&
     Math.abs(point.lat) <= 90 &&
-    Math.abs(point.lng) <= 180
+    Math.abs(point.lng) <= 180 &&
+    (point.accuracy === undefined || (
+      typeof point.accuracy === "number" &&
+      Number.isFinite(point.accuracy) &&
+      point.accuracy >= 0
+    ))
   );
 }
 
+function usesUnavailableAirtelDelivery(deliveryMethod: unknown, paymentMethod: unknown) {
+  return deliveryMethod === "yango" || paymentMethod === "airtel_money";
+}
+
+function trackingUrl(token: string | null) {
+  if (!token) return undefined;
+  const base = process.env.NEXT_PUBLIC_APP_URL?.replace(/\/$/, "") || "";
+  return `${base}/track/${token}`;
+}
+
+function serializeOrder(order: OrderWithRelations, view: "customer" | "owner" | "admin", review?: unknown) {
+  const deliveryAgent = {
+    name: order.deliveryAgentName,
+    phone: order.deliveryAgentPhone,
+    vehicle: order.deliveryAgentVehicle,
+    plate: order.deliveryAgentPlate,
+    location: order.deliveryAgentLat === null || order.deliveryAgentLng === null
+      ? undefined
+      : { lat: order.deliveryAgentLat, lng: order.deliveryAgentLng, updatedAt: order.deliveryAgentLocationUpdatedAt },
+    ...(view === "owner" || view === "admin" ? { trackingToken: order.deliveryAgentTrackingToken, trackingUrl: trackingUrl(order.deliveryAgentTrackingToken) } : {}),
+  };
+
+  const delivery = order.delivery ? {
+    provider: DELIVERY_TO_API[order.delivery.provider],
+    externalId: order.delivery.externalId,
+    quoteId: order.delivery.quoteId,
+    stage: order.delivery.stage,
+    fee: Number(order.delivery.fee),
+    distanceKm: order.delivery.distanceKm === null ? undefined : Number(order.delivery.distanceKm),
+    etaMinutes: order.delivery.etaMinutes,
+    currency: order.delivery.currency,
+    trackingUrl: order.delivery.trackingUrl,
+    pickup: order.delivery.pickupLat === null || order.delivery.pickupLng === null ? undefined : { lat: Number(order.delivery.pickupLat), lng: Number(order.delivery.pickupLng) },
+    dropoff: order.delivery.dropoffLat === null || order.delivery.dropoffLng === null ? undefined : { lat: Number(order.delivery.dropoffLat), lng: Number(order.delivery.dropoffLng) },
+    bookedAt: order.delivery.bookedAt,
+    dispatchedAt: order.delivery.dispatchedAt,
+    deliveredAt: order.delivery.deliveredAt,
+    cancelledAt: order.delivery.cancelledAt,
+    lastSyncedAt: order.delivery.lastSyncedAt,
+    mock: order.delivery.isMock,
+    error: order.delivery.errorMessage,
+  } : undefined;
+  const customerDistanceKm = order.shop.latitude !== null && order.shop.longitude !== null
+    && order.customerLocationLat !== null && order.customerLocationLng !== null
+    ? distanceBetweenKm({ lat: order.shop.latitude, lng: order.shop.longitude }, { lat: order.customerLocationLat, lng: order.customerLocationLng })
+    : undefined;
+  const pickupProximity = typeof customerDistanceKm === "number"
+    ? getPickupProximity(order.id, customerDistanceKm)
+    : { speedKmh: null, etaMinutes: null };
+  return {
+    id: order.id,
+    status: STATUS_TO_API[order.status],
+    subtotal: Number(order.subtotal),
+    deliveryMethod: DELIVERY_TO_API[order.deliveryMethod],
+    deliveryFee: Number(order.deliveryFee),
+    total: Number(order.total),
+    paymentMethod: PAYMENT_TO_API[order.paymentMethod],
+    paymentStatus: order.paymentStatus?.toLowerCase(),
+    commissionAmount: order.commissionAmount === null ? undefined : Number(order.commissionAmount),
+    commissionRate: order.commissionRate === null ? undefined : Number(order.commissionRate),
+    locationSlug: order.locationSlug,
+    customerPhone: order.customerPhone,
+    deliveryAddress: order.deliveryAddress,
+    notes: order.notes,
+    adminNotes: order.adminNotes,
+    saleRecordedAt: order.saleRecordedAt,
+    reservationExpiresAt: order.reservationExpiresAt,
+    customerLocation: order.customerLocationLat === null || order.customerLocationLng === null
+      ? undefined
+      : { lat: order.customerLocationLat, lng: order.customerLocationLng, updatedAt: order.customerLocationUpdatedAt },
+    customerDistanceKm,
+    customerSpeedKmh: pickupProximity.speedKmh,
+    customerEtaMinutes: pickupProximity.etaMinutes,
+    customerId: { id: order.customer.id, firstName: order.customer.firstName, lastName: order.customer.lastName, email: order.customer.email },
+    shopId: {
+      id: order.shop.id,
+      name: order.shop.name,
+      ownerId: order.shop.ownerId,
+      profileImage: order.shop.profileImageUrl,
+      locationId: order.shop.location?.slug || order.shop.locationId,
+      coordinates: order.shop.latitude === null || order.shop.longitude === null ? undefined : { lat: order.shop.latitude, lng: order.shop.longitude },
+      contact: { phone: order.shop.contactPhone },
+    },
+    items: order.items.map((item) => ({
+      productId: { id: item.product.id, name: item.product.name, images: item.product.imagesUrl },
+      quantity: item.quantity,
+      price: Number(item.unitPrice),
+      unitPrice: Number(item.unitPrice),
+      productName: item.productName,
+    })),
+    deliveryAgent,
+    delivery,
+    escrow: order.escrow ? {
+      status: ESCROW_TO_API[order.escrow.status],
+      amount: Number(order.escrow.amount),
+      goodsAmount: Number(order.escrow.goodsAmount),
+      deliveryFee: Number(order.escrow.deliveryFee),
+      shopPayout: order.escrow.shopPayout === null ? undefined : Number(order.escrow.shopPayout),
+      courierPayout: order.escrow.courierPayout === null ? undefined : Number(order.escrow.courierPayout),
+      reference: order.escrow.reference,
+      heldAt: order.escrow.heldAt,
+      releasedAt: order.escrow.releasedAt,
+      refundedAt: order.escrow.refundedAt,
+    } : undefined,
+    review,
+    createdAt: order.createdAt,
+    updatedAt: order.updatedAt,
+  };
+}
+
+// Find shop by identifier (UUID or ownerId)
+async function findShop(identifier: string) {
+  if (!UUID_PATTERN.test(identifier)) return null;
+  const byId = await prisma.shop.findUnique({ where: { id: identifier }, select: { id: true, ownerId: true } });
+  return byId || prisma.shop.findFirst({ where: { ownerId: identifier }, select: { id: true, ownerId: true } });
+}
+
+// GET - Fetch orders
 export async function GET(request: NextRequest) {
   try {
     const session = await getSessionUser(request);
     if (!session) return notSignedIn();
-
-    await connectToDatabase();
     const { searchParams } = new URL(request.url);
-
-    const query: Record<string, unknown> = {};
     const singleId = searchParams.get("id");
-    if (singleId) {
-      if (!mongoose.isValidObjectId(singleId)) {
-        return NextResponse.json({ error: "Invalid order" }, { status: 400 });
-      }
-      query._id = singleId;
-    }
+    if (singleId && !UUID_PATTERN.test(singleId)) return NextResponse.json({ error: "Invalid order" }, { status: 400 });
 
+    const where: Prisma.OrderWhereInput = {};
     const customerParam = searchParams.get("customerId");
-    if (customerParam) query.customerId = customerParam;
-
-    // Sellers query with their user id, while orders store the Shop id.
     const shopParam = searchParams.get("shopId");
     let ownsShop = false;
+    if (customerParam && !UUID_PATTERN.test(customerParam)) return NextResponse.json({ error: "Invalid customer" }, { status: 400 });
+    if (customerParam) where.customerId = customerParam;
     if (shopParam) {
-      if (!mongoose.isValidObjectId(shopParam)) {
-        return NextResponse.json({ error: "Invalid shop" }, { status: 400 });
-      }
-      const shop = await Shop.findOne({ $or: [{ _id: shopParam }, { ownerId: shopParam }] })
-        .select("ownerId")
-        .lean();
-      ownsShop = shop?.ownerId?.toString() === session.id;
-      query.shopId = shop?._id ?? shopParam;
+      const shop = await findShop(shopParam);
+      if (!shop) return NextResponse.json({ error: "Invalid shop" }, { status: 400 });
+      ownsShop = shop.ownerId === session.id;
+      where.shopId = shop.id;
     }
-
-    // Admins and a shop's owner may filter freely. Anyone else sees only their own orders.
-    // A single-order read checks access after loading, since either party may ask for it.
     if (session.role !== "admin" && !ownsShop && !singleId) {
       if (shopParam && customerParam !== session.id) return forbidden();
       if (customerParam && customerParam !== session.id) return forbidden();
-      query.customerId = session.id;
+      where.customerId = session.id;
     }
+    const statusParam = searchParams.get("status");
+    if (statusParam && statusParam !== "all" && isOrderStatus(statusParam)) where.status = STATUS_TO_DB[statusParam];
+    if (singleId) where.id = singleId;
 
-    const status = searchParams.get("status");
-    if (status && status !== "all") query.status = status;
-
-    const sort = searchParams.get("sort") || "createdAt";
-    const order = searchParams.get("order") === "asc" ? 1 : -1;
-
-    const orders = await Order.find(query)
-      .sort({ [sort]: order })
-      .limit(singleId ? 1 : 200)
-      .populate("customerId", "firstName lastName email")
-      .populate("shopId", "name ownerId profileImage locationId coordinates")
-      .populate("items.productId", "name images")
-      .lean();
-
-    if (singleId && orders.length === 0) {
-      return NextResponse.json({ error: "Order not found" }, { status: 404 });
+    const sortParam = searchParams.get("sort") || "createdAt";
+    const sortField = (["createdAt", "updatedAt", "total", "status"] as const).includes(sortParam as "createdAt" | "updatedAt" | "total" | "status")
+      ? sortParam as "createdAt" | "updatedAt" | "total" | "status"
+      : "createdAt";
+    const direction = searchParams.get("order") === "asc" ? "asc" : "desc";
+    const orders = await prisma.order.findMany({
+      where,
+      orderBy: { [sortField]: direction },
+      take: singleId ? 1 : 200,
+      include: ORDER_INCLUDE,
+    });
+    if (singleId && !orders.length) return NextResponse.json({ error: "Order not found" }, { status: 404 });
+    if (singleId && orders.length) {
+      const order = orders[0];
+      if (session.role !== "admin" && order.customerId !== session.id && order.shop.ownerId !== session.id) return forbidden();
     }
-
-    if (singleId) {
-      // Either party on the order may read it, nobody else.
-      const only = orders[0];
-      const populatedShop = only.shopId as unknown as Record<string, unknown>;
-      const ownerId =
-        populatedShop && typeof populatedShop === "object" && "ownerId" in populatedShop
-          ? String(populatedShop.ownerId)
-          : undefined;
-      const populatedCustomer = only.customerId as unknown as Record<string, unknown>;
-      const orderCustomerId =
-        populatedCustomer && typeof populatedCustomer === "object" && "_id" in populatedCustomer
-          ? String(populatedCustomer._id)
-          : String(only.customerId);
-      if (session.role !== "admin" && ownerId !== session.id && orderCustomerId !== session.id) {
-        return forbidden();
-      }
-    }
-
-    const reviewsByOrder = new Map<
-      string,
-      { id: string; rating: number; comment: string; createdAt: Date }
-    >();
-    if (session.role === "customer" && orders.length > 0) {
-      const reviews = await Review.find({
-        orderId: { $in: orders.map((order) => order._id) },
-      })
-        .select("orderId rating comment createdAt")
-        .lean();
-      reviews.forEach((review) =>
-        reviewsByOrder.set(review.orderId.toString(), {
-          id: review._id.toString(),
-          rating: review.rating,
-          comment: review.comment || "",
-          createdAt: review.createdAt,
-        })
-      );
-    }
+    const reviews = session.role === "customer" && orders.length
+      ? await prisma.review.findMany({ where: { orderId: { in: orders.map((order) => order.id) } }, select: { id: true, orderId: true, rating: true, comment: true, createdAt: true } })
+      : [];
+    const reviewsByOrder = new Map(reviews.map((review) => [review.orderId, { id: review.id, rating: review.rating, comment: review.comment || "", createdAt: review.createdAt }]));
 
     return NextResponse.json({
-      orders: orders.map((o) => {
-        const populatedShop = o.shopId as unknown as Record<string, unknown>;
-        const shopOwnerId =
-          populatedShop && typeof populatedShop === "object" && "ownerId" in populatedShop
-            ? String(populatedShop.ownerId)
-            : undefined;
-        // A single-order read has no shopId param, so ownership is decided from the order itself.
-        const seenByOwner = session.role === "admin" || ownsShop || shopOwnerId === session.id;
-        const shopCoordinates =
-          populatedShop && typeof populatedShop === "object" && "coordinates" in populatedShop
-            ? (populatedShop.coordinates as { lat?: number; lng?: number } | undefined)
-            : undefined;
-        const customerPoint = o.customerLocation;
-        const customerDistanceKm =
-          shopCoordinates?.lat && shopCoordinates?.lng && customerPoint?.lat && customerPoint?.lng
-            ? distanceBetweenKm(
-                { lat: shopCoordinates.lat, lng: shopCoordinates.lng },
-                { lat: customerPoint.lat, lng: customerPoint.lng }
-              )
-            : undefined;
-        return {
-          ...o,
-          id: o._id.toString(),
-          status: normalizeOrderStatus(o.status),
-          ...(session.role === "customer"
-            ? { review: reviewsByOrder.get(o._id.toString()) ?? null }
-            : {}),
-          customerDistanceKm,
-          customerEtaMinutes:
-            typeof customerDistanceKm === "number"
-              ? Math.max(1, Math.round((customerDistanceKm / 25) * 60))
-              : undefined,
-          customerId: populateToStr(o.customerId),
-          shopId: (() => {
-            const shop = o.shopId as unknown as Record<string, unknown>;
-            if (!shop || typeof shop !== "object" || !("_id" in shop)) return populateToStr(o.shopId);
-            return { ...shop, id: String(shop._id), ownerId: String(shop.ownerId) };
-          })(),
-          items: o.items.map((item) => ({
-            ...item,
-            productId: populateToStr(item.productId),
-          })),
-          // The tracking token is a shared secret: only the shop (or admin) gets the link.
-          deliveryAgent: seenByOwner
-            ? {
-                ...o.deliveryAgent,
-                trackingUrl: trackingUrl(o.deliveryAgent?.trackingToken),
-              }
-            : publicDeliveryAgent(o.deliveryAgent as Record<string, unknown> | undefined),
-        };
-      }),
+      orders: orders.map((order) => serializeOrder(
+        order,
+        session.role === "admin" ? "admin" : order.shop.ownerId === session.id ? "owner" : "customer",
+        session.role === "customer" ? reviewsByOrder.get(order.id) ?? null : undefined,
+      )),
     });
   } catch (error) {
     console.error("Orders GET error:", error);
@@ -231,543 +285,420 @@ export async function GET(request: NextRequest) {
   }
 }
 
-interface OrderLineInput {
-  productId?: unknown;
-  quantity?: unknown;
-}
-
+// POST - Create order
 export async function POST(request: NextRequest) {
   try {
-    // The order belongs to the signed-in caller, never to an ID in the request.
     const session = await getSessionUser(request);
     if (!session) return notSignedIn();
     if (session.role !== "customer") return forbidden();
-    const customerId = session.id;
-
-    await connectToDatabase();
     const body = await request.json();
-    const { shopId, items, notes } = body;
     const deliveryMethod = body.deliveryMethod as "yango" | "pickup";
     const paymentMethod = body.paymentMethod;
     const subtotalInput = Number(body.subtotal ?? body.total);
-    const deliveryAddress =
-      typeof body.deliveryAddress === "string" ? body.deliveryAddress.trim().slice(0, 500) : "";
-
-    const lines: OrderLineInput[] = Array.isArray(items) ? items : [];
-    const validLines = lines.every(
-      (line) =>
-        mongoose.isValidObjectId(line?.productId) &&
-        Number.isInteger(line?.quantity) &&
-        (line.quantity as number) >= 1
-    );
-    if (
-      !mongoose.isValidObjectId(shopId) ||
-      lines.length === 0 ||
-      !validLines ||
-      !["yango", "pickup"].includes(deliveryMethod) ||
-      // Pickup is cash on collection; delivery is paid into escrow up front.
-      !["airtel_money", "cash"].includes(paymentMethod) ||
-      (deliveryMethod === "pickup" ? paymentMethod !== "cash" : paymentMethod !== "airtel_money") ||
-      !Number.isFinite(subtotalInput) ||
-      typeof body.customerPhone !== "string" ||
-      !body.customerPhone.trim() ||
-      (deliveryMethod === "yango" && !deliveryAddress)
-    ) {
-      return NextResponse.json({ error: "Invalid order details" }, { status: 400 });
-    }
-
-    const [shop, products] = await Promise.all([
-      Shop.findById(shopId).select("name ownerId coordinates contact.phone").lean(),
-      Product.find({ _id: { $in: lines.map((line) => line.productId as string) }, shopId })
-        .select("name price stock isAvailable")
-        .lean(),
-    ]);
-    if (!shop) {
-      return NextResponse.json({ error: "Shop not found" }, { status: 404 });
-    }
-
-    // The courier price is the one the customer confirmed at checkout: the
-    // signed quote binds the shop, the provider and the delivery address.
-    let deliveryQuote: ReturnType<typeof verifyQuote> = null;
-    if (deliveryMethod === "yango") {
-      const quote = verifyQuote(body.deliveryQuoteId);
-      if (
-        !quote ||
-        quote.shopId !== String(shopId) ||
-        quote.provider !== "yango" ||
-        quote.addr !== addressHash(deliveryAddress)
-      ) {
-        return NextResponse.json(
-          {
-            error: "The delivery price has expired. Refresh it and try again.",
-            code: "DELIVERY_QUOTE_EXPIRED",
-          },
-          { status: 409 }
-        );
-      }
-      deliveryQuote = quote;
-    }
-
-    const promotionPosts = products.length > 0
-      ? await FeedPost.find({
-          relatedShopId: shop._id,
-          relatedProductId: { $in: products.map((product) => product._id) },
-          isPromotion: true,
-        })
-          .sort({ createdAt: -1 })
-          .select("relatedProductId product")
-          .lean()
-      : [];
-    const promotionPrices = new Map<string, number>();
-    promotionPosts.forEach((post) => {
-      const productId = post.relatedProductId?.toString();
-      const price = Number(post.product?.price);
-      const originalPrice = Number(post.product?.originalPrice);
-      if (productId && !promotionPrices.has(productId) && price > 0 && originalPrice > price) {
-        promotionPrices.set(productId, price);
-      }
-    });
-    const orderPrice = (product: (typeof products)[number]) => {
-      const promotionPrice = promotionPrices.get(product._id.toString());
-      return promotionPrice && promotionPrice < product.price ? promotionPrice : product.price;
-    };
-
-    // The database, not the browser cart, decides price and availability.
-    const byId = new Map(products.map((product) => [product._id.toString(), product]));
-    const orderItems = [];
-    const problems: string[] = [];
-    let serverTotal = 0;
-
-    for (const line of lines) {
-      const product = byId.get(String(line.productId));
-      const quantity = line.quantity as number;
-      if (!product || !product.isAvailable) {
-        problems.push(`${product?.name || "A product"} is no longer available`);
-      } else if (product.stock < quantity) {
-        problems.push(`Only ${product.stock} of ${product.name} left`);
-      } else {
-        const price = orderPrice(product);
-        orderItems.push({ productId: product._id, quantity, price });
-        serverTotal += price * quantity;
-      }
-    }
-
-    const current = products.map((product) => ({
-      productId: product._id.toString(),
-      price: orderPrice(product),
-      stock: product.stock,
-      isAvailable: product.isAvailable,
-    }));
-
-    if (problems.length > 0) {
-      return NextResponse.json({ error: problems.join(". "), current }, { status: 409 });
-    }
-    if (serverTotal !== subtotalInput) {
+    const deliveryAddress = typeof body.deliveryAddress === "string" ? body.deliveryAddress.trim().slice(0, 500) : "";
+    const inputLines: unknown[] = Array.isArray(body.items) ? body.items : [];
+    if (usesUnavailableAirtelDelivery(deliveryMethod, paymentMethod) || !DELIVERY_INTEGRATION_ENABLED && deliveryMethod !== "pickup") {
       return NextResponse.json(
-        { error: "Prices have changed. Please review your order and try again.", current },
+        { error: "Yango delivery is unavailable until payment verification is configured", code: "PAYMENT_NOT_CONFIGURED" },
         { status: 409 }
       );
     }
+    const validInputLines = inputLines.filter(isValidOrderLine);
+    if (
+      typeof body.shopId !== "string" || !UUID_PATTERN.test(body.shopId) || !inputLines.length || validInputLines.length !== inputLines.length
+      || !["yango", "pickup"].includes(deliveryMethod) || !["airtel_money", "cash"].includes(paymentMethod)
+      || (deliveryMethod === "pickup" ? paymentMethod !== "cash" : paymentMethod !== "airtel_money")
+      || !Number.isFinite(subtotalInput) || typeof body.customerPhone !== "string" || !body.customerPhone.trim()
+      || (deliveryMethod === "yango" && !deliveryAddress)
+    ) return NextResponse.json({ error: "Invalid order details" }, { status: 400 });
 
-    const customer = await User.findById(customerId).select("firstName lastName").lean();
-    const customerName = [customer?.firstName, customer?.lastName].filter(Boolean).join(" ") || "Customer";
-    const customerPhone = body.customerPhone.trim().slice(0, 40);
-    const deliveryFee = deliveryQuote?.fee ?? 0;
-    const total = serverTotal + deliveryFee;
-    const pickupPoint =
-      shop.coordinates?.lat && shop.coordinates?.lng
-        ? { lat: shop.coordinates.lat, lng: shop.coordinates.lng }
-        : DEFAULT_ORIGIN;
-    const orderId = new mongoose.Types.ObjectId();
-    const escrowReference = `esc_${orderId.toString().slice(-10)}`;
-
-    const order = await Order.create({
-      _id: orderId,
-      customerId,
-      shopId,
-      items: orderItems,
-      status: "order_placed",
-      subtotal: serverTotal,
-      deliveryMethod,
-      deliveryFee,
-      total,
-      paymentMethod,
-      customerPhone,
-      deliveryAddress,
-      notes: typeof notes === "string" ? notes.slice(0, 1000) : undefined,
-      delivery: deliveryQuote
-        ? {
-            provider: "yango",
-            quoteId: body.deliveryQuoteId,
-            stage: "quoted",
-            fee: deliveryQuote.fee,
-            distanceKm: deliveryQuote.distanceKm,
-            etaMinutes: deliveryQuote.etaMinutes,
-            currency: "ZMW",
-            pickup: pickupPoint,
-            dropoff: mockDropoff(pickupPoint, deliveryQuote.distanceKm, deliveryAddress),
-            mock: !process.env.YANGO_DELIVERY_TOKEN,
-          }
-        : undefined,
-      escrow:
-        deliveryMethod === "pickup"
-          ? {
-              status: "cash",
-              amount: total,
-              goodsAmount: serverTotal,
-              deliveryFee: 0,
-              reference: escrowReference,
-            }
-          : {
-              status: "held",
-              amount: total,
-              goodsAmount: serverTotal,
-              deliveryFee,
-              reference: escrowReference,
-              heldAt: new Date(),
-            },
+    const quantities = new Map<string, number>();
+    for (const line of validInputLines) {
+      quantities.set(line.productId, (quantities.get(line.productId) || 0) + line.quantity);
+    }
+    const shop = await prisma.shop.findUnique({
+      where: { id: body.shopId },
+      include: { location: { select: { slug: true } } },
     });
+    if (!shop) return NextResponse.json({ error: "Shop not found" }, { status: 404 });
+    const productIds = [...quantities.keys()];
+    const products = await prisma.product.findMany({
+      where: { id: { in: productIds }, shopId: shop.id },
+      select: { id: true, name: true, price: true, stock: true, isAvailable: true },
+    });
+    const byId = new Map(products.map((product) => [product.id, product]));
 
-    const orderRef = `#${order._id.toString().slice(-6).toUpperCase()}`;
+    let quote: ReturnType<typeof verifyQuote> = null;
+    if (deliveryMethod === "yango") {
+      quote = verifyQuote(body.deliveryQuoteId);
+      if (!quote || quote.shopId !== shop.id || quote.provider !== "yango" || quote.addr !== addressHash(deliveryAddress)) {
+        return NextResponse.json({ error: "The delivery price has expired. Refresh it and try again.", code: "DELIVERY_QUOTE_EXPIRED" }, { status: 409 });
+      }
+    }
+
+    const promotionPosts = await prisma.feedPost.findMany({
+      where: { relatedShopId: shop.id, relatedProductId: { in: productIds }, isPromotion: true },
+      orderBy: { createdAt: "desc" },
+      select: { relatedProductId: true, productSnapshot: true },
+    });
+    const promotionPrices = new Map<string, number>();
+    for (const post of promotionPosts) {
+      const snapshot = post.productSnapshot;
+      if (!post.relatedProductId || promotionPrices.has(post.relatedProductId) || !snapshot || typeof snapshot !== "object" || Array.isArray(snapshot)) continue;
+      const price = Number((snapshot as Record<string, unknown>).price);
+      const originalPrice = Number((snapshot as Record<string, unknown>).originalPrice);
+      if (price > 0 && originalPrice > price) promotionPrices.set(post.relatedProductId, price);
+    }
+    const lineItems: Array<{ productId: string; productName: string; quantity: number; unitPrice: number }> = [];
+    const problems: string[] = [];
+    let serverSubtotalCents = 0;
+    for (const [productId, quantity] of quantities) {
+      const product = byId.get(productId);
+      if (!product || !product.isAvailable) {
+        problems.push(`${product?.name || "A product"} is no longer available`);
+        continue;
+      }
+      if (product.stock < quantity) {
+        problems.push(`Only ${product.stock} of ${product.name} left`);
+        continue;
+      }
+      const currentPrice = Number(product.price);
+      const promotionPrice = promotionPrices.get(productId);
+      const unitPrice = promotionPrice && promotionPrice < currentPrice ? promotionPrice : currentPrice;
+      lineItems.push({ productId, productName: product.name, quantity, unitPrice });
+      serverSubtotalCents += Math.round(unitPrice * 100) * quantity;
+    }
+    const current = products.map((product) => ({
+      productId: product.id,
+      price: promotionPrices.get(product.id) && promotionPrices.get(product.id)! < Number(product.price) ? promotionPrices.get(product.id) : Number(product.price),
+      stock: product.stock,
+      isAvailable: product.isAvailable,
+    }));
+    if (problems.length) return NextResponse.json({ error: problems.join(". "), current }, { status: 409 });
+    if (serverSubtotalCents !== Math.round(subtotalInput * 100)) {
+      return NextResponse.json({ error: "Prices have changed. Please review your order and try again.", current }, { status: 409 });
+    }
+
+    const subtotal = serverSubtotalCents / 100;
+    const deliveryFee = quote?.fee ?? 0;
+    const total = subtotal + deliveryFee;
+    const pickup = shop.latitude !== null && shop.longitude !== null ? { lat: shop.latitude, lng: shop.longitude } : DEFAULT_ORIGIN;
+    const dropoff = quote ? mockDropoff(pickup, quote.distanceKm, deliveryAddress) : undefined;
+    const escrowReference = `esc_${crypto.randomUUID().replace(/-/g, "").slice(-10)}`;
+    const config = await prisma.platformConfig.findUnique({ where: { key: "default" }, select: { commissionRate: true } });
+    const commissionRate = config ? Number(config.commissionRate) : 0.05;
+    const commissionAmount = Math.round(subtotal * commissionRate * 100) / 100;
+
+    const order = await prisma.$transaction(async (tx) => {
+      for (const item of lineItems) {
+        const product = byId.get(item.productId)!;
+        const changed = await tx.product.updateMany({
+          where: { id: item.productId, shopId: shop.id, isAvailable: true, stock: { gte: item.quantity } },
+          data: {
+            stock: { decrement: item.quantity },
+            ...(product.stock === item.quantity ? { isAvailable: false } : {}),
+          },
+        });
+        if (changed.count !== 1) throw new Error("checkout_inventory_conflict");
+      }
+      return tx.order.create({
+        data: {
+          customerId: session.id,
+          shopId: shop.id,
+          status: "OrderPlaced",
+          deliveryMethod: deliveryMethod === "pickup" ? "Pickup" : "Yango",
+          subtotal,
+          deliveryFee,
+          total,
+          paymentMethod: paymentMethod === "cash" ? "Cash" : "AirtelMoney",
+          commissionRate,
+          commissionAmount,
+          locationId: shop.locationId,
+          locationSlug: shop.location?.slug,
+          customerPhone: body.customerPhone.trim().slice(0, 40),
+          deliveryAddress: deliveryAddress || null,
+          notes: typeof body.notes === "string" ? body.notes.slice(0, 1000) : null,
+          items: { create: lineItems },
+          ...(quote ? {
+            delivery: { create: {
+              provider: "Yango",
+              quoteId: body.deliveryQuoteId,
+              stage: "quoted",
+              fee: quote.fee,
+              distanceKm: quote.distanceKm,
+              etaMinutes: quote.etaMinutes,
+              currency: "ZMW",
+              pickupLat: pickup.lat,
+              pickupLng: pickup.lng,
+              dropoffLat: dropoff?.lat,
+              dropoffLng: dropoff?.lng,
+              isMock: !process.env.YANGO_DELIVERY_TOKEN,
+            } },
+          } : {}),
+          escrow: { create: {
+            status: deliveryMethod === "pickup" ? "Cash" : "Held",
+            amount: total,
+            goodsAmount: subtotal,
+            deliveryFee,
+            reference: escrowReference,
+            ...(deliveryMethod === "pickup" ? {} : { heldAt: new Date() }),
+          } },
+        },
+        include: ORDER_INCLUDE,
+      });
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+
+    const orderRef = `#${order.id.slice(-6).toUpperCase()}`;
+    const customer = await prisma.user.findUnique({ where: { id: session.id }, select: { firstName: true, lastName: true } });
+    const customerName = [customer?.firstName, customer?.lastName].filter(Boolean).join(" ") || "Customer";
     const orderKind = deliveryMethod === "pickup" ? "pickup" : "delivery";
-    const paymentNote =
-      deliveryMethod === "pickup"
-        ? "Payment is cash on collection."
-        : `K${total.toLocaleString()} will be released when you confirm receipt.`;
-
-    // Both parties are told the moment the order exists.
+    const paymentNote = deliveryMethod === "pickup" ? "Payment is cash on collection." : `K${total.toLocaleString()} will be released when you confirm receipt.`;
     await Promise.all([
       createNotification({
-        userId: shop.ownerId.toString(),
+        userId: shop.ownerId,
         type: "order",
         title: `New order ${orderRef}`,
-        message: `${customerName} (${customerPhone}) placed a ${orderKind} order worth K${total.toLocaleString()}. ${paymentNote} Confirm it to ${deliveryMethod === "pickup" ? "prepare it for collection" : "book a Yango courier"}.`,
+        message: `${customerName} (${body.customerPhone.trim()}) placed a ${orderKind} order worth K${total.toLocaleString()}. ${paymentNote} Confirm it to ${deliveryMethod === "pickup" ? "prepare it for collection" : "book a Yango courier"}.`,
         actionUrl: "/shop/orders",
-        relatedId: order._id.toString(),
+        relatedId: order.id,
       }),
       createNotification({
-        userId: customerId,
+        userId: session.id,
         type: "order",
         title: `Order placed ${orderRef}`,
         message: `${shop.name} has received your ${orderKind} order worth K${total.toLocaleString()}. ${deliveryMethod === "pickup" ? "Pay cash when you collect it." : "Your payment will be released when you confirm delivery."} You will be notified when the shop confirms.`,
         actionUrl: "/customer/orders",
-        relatedId: order._id.toString(),
+        relatedId: order.id,
       }),
     ]).catch((error) => console.error("Order placed notifications failed:", error));
 
-    emitOrderStatusChanged({
-      orderId: order._id.toString(),
-      customerId,
-      shopOwnerId: shop.ownerId.toString(),
-      status: order.status,
-      deliveryMethod,
-      actorId: customerId,
-    });
-
-    return NextResponse.json({ order: { ...order.toObject(), id: order._id.toString() } }, { status: 201 });
+    return NextResponse.json({ order: serializeOrder(order, "customer") }, { status: 201 });
   } catch (error) {
+    if (error instanceof Error && error.message === "checkout_inventory_conflict") {
+      return NextResponse.json({ error: "Stock changed during checkout. Refresh your cart and try again." }, { status: 409 });
+    }
     console.error("Orders POST error:", error);
     return NextResponse.json({ error: "Failed to create order" }, { status: 500 });
   }
 }
 
+// Transition input type
 interface TransitionInput {
+  id?: unknown;
   status?: unknown;
   cancellationReason?: unknown;
   deliveryAgent?: { name?: unknown; phone?: unknown };
   customerLocation?: unknown;
+  stopSharingPickupLocation?: boolean;
 }
 
-/**
- * Records the sale for a completed order: the shop's counters go up and each
- * ordered product loses the ordered quantity from stock. Guarded by
- * `saleRecordedAt` so a double confirm cannot discount stock twice.
- */
-async function recordSale(orderId: mongoose.Types.ObjectId) {
-  const claimed = await Order.findOneAndUpdate(
-    { _id: orderId, saleRecordedAt: { $exists: false } },
-    { $set: { saleRecordedAt: new Date() } },
-    { new: true }
-  )
-    .select("shopId items total")
-    .lean();
-  if (!claimed) return false;
-
-  const now = new Date();
-  await Promise.all([
-    ...claimed.items.map((item) =>
-      Product.updateOne(
-        { _id: item.productId },
-        [
-          {
-            $set: {
-              // Clamped at zero so a stale stock count cannot go negative.
-              stock: { $max: [0, { $subtract: ["$stock", item.quantity] }] },
-              soldCount: { $add: [{ $ifNull: ["$soldCount", 0] }, item.quantity] },
-              lastSoldAt: now,
-              isAvailable: {
-                $cond: [{ $gt: [{ $subtract: ["$stock", item.quantity] }, 0] }, true, false],
-              },
-            },
-          },
-        ],
-        { updatePipeline: true }
-      )
-    ),
-    Shop.updateOne(
-      { _id: claimed.shopId },
-      [
-        {
-          $set: {
-            totalSales: { $add: [{ $ifNull: ["$totalSales", 0] }, 1] },
-            totalRevenue: { $add: [{ $ifNull: ["$totalRevenue", 0] }, claimed.total] },
-          },
-        },
-      ],
-      { updatePipeline: true }
-    ),
-  ]);
-  return true;
-}
-
+// PUT - Update order status/transition
 export async function PUT(request: NextRequest) {
   try {
     const session = await getSessionUser(request);
     if (!session) return notSignedIn();
-
-    await connectToDatabase();
-    const body: TransitionInput & { id?: string } = await request.json();
-    const { id } = body;
-
-    if (!id || !mongoose.isValidObjectId(id)) {
-      return NextResponse.json({ error: "Order ID is required" }, { status: 400 });
-    }
-
-    const existing = await Order.findById(id)
-      .select(
-        "shopId customerId status deliveryMethod total subtotal deliveryFee paymentMethod deliveryAddress customerPhone notes delivery deliveryAgent"
-      )
-      .lean();
-    if (!existing) {
-      return NextResponse.json({ error: "Order not found" }, { status: 404 });
-    }
-
-    const shop = await Shop.findById(existing.shopId).select("name ownerId contact coordinates").lean();
-    const isShopOwner = shop?.ownerId?.toString() === session.id;
-    const isCustomer = existing.customerId.toString() === session.id;
-    const current = normalizeOrderStatus(existing.status);
-
-    const update: Record<string, unknown> = {};
-
-    // ── Pickup: the customer shares their live position so the shop can see
-    // how far away they are. Only the customer may set it, and only on pickup.
-    if (body.customerLocation !== undefined) {
-      if (!isCustomer && session.role !== "admin") return forbidden();
-      if (existing.deliveryMethod !== "pickup") {
-        return NextResponse.json(
-          { error: "Location sharing is only used for pickup orders" },
-          { status: 400 }
-        );
+    const body = await request.json() as TransitionInput;
+    if (typeof body.id !== "string" || !UUID_PATTERN.test(body.id)) return NextResponse.json({ error: "Order ID is required" }, { status: 400 });
+    const existing = await prisma.order.findUnique({ where: { id: body.id }, include: ORDER_INCLUDE });
+    if (!existing) return NextResponse.json({ error: "Order not found" }, { status: 404 });
+    const isShopOwner = existing.shop.ownerId === session.id;
+    const isCustomer = existing.customerId === session.id;
+    const current = STATUS_TO_API[existing.status];
+    const isAdmin = session.role === "admin";
+    const updateData: Prisma.OrderUncheckedUpdateInput = {};
+    let pickupLocationUpdate: { lat: number; lng: number; accuracyMeters: number } | null = null;
+    if (body.stopSharingPickupLocation) {
+      if (!isCustomer) return forbidden();
+      if (existing.deliveryMethod !== "Pickup" || existing.status !== "Approved") {
+        return NextResponse.json({ error: "Pickup location sharing is not active for this order" }, { status: 409 });
       }
-      if (!validCoords(body.customerLocation)) {
-        return NextResponse.json({ error: "A valid location is required" }, { status: 400 });
+      updateData.customerLocationLat = null;
+      updateData.customerLocationLng = null;
+      updateData.customerLocationUpdatedAt = null;
+    } else if (body.customerLocation !== undefined) {
+      if (!isCustomer && !isAdmin) return forbidden();
+      if (existing.deliveryMethod !== "Pickup") return NextResponse.json({ error: "Location sharing is only used for pickup orders" }, { status: 400 });
+      if (existing.status !== "Approved") return NextResponse.json({ error: "Location sharing is only available while pickup is being arranged" }, { status: 409 });
+      if (!validCoords(body.customerLocation)) return NextResponse.json({ error: "A valid location is required" }, { status: 400 });
+      if (existing.customerLocationUpdatedAt && Date.now() - existing.customerLocationUpdatedAt.getTime() < 5_000) {
+        return NextResponse.json({ error: "Please wait before sharing another location update" }, { status: 429 });
       }
-      update.customerLocation = {
+      updateData.customerLocationLat = body.customerLocation.lat;
+      updateData.customerLocationLng = body.customerLocation.lng;
+      updateData.customerLocationUpdatedAt = new Date();
+      pickupLocationUpdate = {
         lat: body.customerLocation.lat,
         lng: body.customerLocation.lng,
-        updatedAt: new Date(),
+        accuracyMeters: body.customerLocation.accuracy ?? Number.POSITIVE_INFINITY,
       };
     }
-
-    // ── Delivery agent details (name, phone) from the shop ──
-    if (body.deliveryAgent && (isShopOwner || session.role === "admin")) {
-      if (body.deliveryAgent.name !== undefined) {
-        update["deliveryAgent.name"] = String(body.deliveryAgent.name).slice(0, 80);
-      }
-      if (body.deliveryAgent.phone !== undefined) {
-        update["deliveryAgent.phone"] = String(body.deliveryAgent.phone).slice(0, 40);
-      }
+    if (body.deliveryAgent && (isShopOwner || isAdmin)) {
+      if (body.deliveryAgent.name !== undefined) updateData.deliveryAgentName = String(body.deliveryAgent.name).slice(0, 80);
+      if (body.deliveryAgent.phone !== undefined) updateData.deliveryAgentPhone = String(body.deliveryAgent.phone).slice(0, 40);
     }
 
-    // ── Status transition ──
     let next: OrderStatus | null = null;
     if (body.status !== undefined) {
-      if (!isOrderStatus(body.status)) {
-        return NextResponse.json({ error: "Invalid order status" }, { status: 400 });
-      }
+      if (!isOrderStatus(body.status)) return NextResponse.json({ error: "Invalid order status" }, { status: 400 });
       next = body.status;
-
-      const isAdmin = session.role === "admin";
-
+      if (!DELIVERY_INTEGRATION_ENABLED && existing.deliveryMethod !== "Pickup" && next !== "cancelled") {
+        return NextResponse.json(
+          { error: "Delivery order actions are unavailable until the delivery integration is configured", code: "DELIVERY_NOT_CONFIGURED" },
+          { status: 409 }
+        );
+      }
       if (next === "cancelled") {
-        if (!isAdmin && !(isShopOwner || isCustomer)) return forbidden();
-        if (!canCancelOrder(current)) {
-          return NextResponse.json({ error: TRANSITION_ERROR }, { status: 409 });
-        }
-        const cancellationReason =
-          typeof body.cancellationReason === "string"
-            ? body.cancellationReason.trim().slice(0, 500)
-            : "";
-        if (!cancellationReason) {
+        if (!isAdmin && !isShopOwner && !isCustomer) return forbidden();
+        if (!canCancelOrder(current)) return NextResponse.json({ error: transitionError }, { status: 409 });
+      } else if (next === "completed") {
+        if (!isAdmin && !isCustomer) return forbidden();
+        if (current !== "delivered") return NextResponse.json({ error: transitionError }, { status: 409 });
+        if (existing.paymentMethod === "AirtelMoney" && existing.paymentStatus !== "Paid") {
           return NextResponse.json(
-            { error: "Please provide a reason for cancelling this order" },
-            { status: 400 }
+            { error: "Payment has not been verified; escrow cannot be released", code: "PAYMENT_NOT_VERIFIED" },
+            { status: 409 }
           );
         }
-        update.cancellation = {
-          side: isAdmin ? "admin" : isShopOwner ? "shop" : "customer",
-          actorId: new mongoose.Types.ObjectId(session.id),
-          reason: cancellationReason,
-          createdAt: new Date(),
-        };
-      } else if (next === "completed") {
-        // Only the customer closes the loop, and only once the goods arrived.
-        if (!isAdmin && !isCustomer) return forbidden();
-        if (current !== "delivered") {
-          return NextResponse.json({ error: TRANSITION_ERROR }, { status: 409 });
-        }
       } else {
-        // Shop-driven steps: placed → approved → delivery in progress → delivered.
         if (!isAdmin && !isShopOwner) return forbidden();
         const allowed: Record<string, OrderStatus> = {
           order_placed: "approved",
-          // Delivery normally goes through agent_assigned automatically; this is
-          // the manual hand-off path when the shop uses its own rider.
-          approved: existing.deliveryMethod === "pickup" ? "delivered" : "delivery_in_progress",
+          approved: existing.deliveryMethod === "Pickup" ? "delivered" : "delivery_in_progress",
           agent_assigned: "delivery_in_progress",
           delivery_in_progress: "delivered",
         };
-        if (allowed[current] !== next) {
-          return NextResponse.json({ error: TRANSITION_ERROR }, { status: 409 });
+        if (allowed[current] !== next) return NextResponse.json({ error: transitionError }, { status: 409 });
+      }
+      updateData.status = STATUS_TO_DB[next];
+      if (existing.deliveryMethod === "Pickup" && ["delivered", "completed", "cancelled"].includes(next)) {
+        updateData.customerLocationLat = null;
+        updateData.customerLocationLng = null;
+        updateData.customerLocationUpdatedAt = null;
+      }
+      if (next === "delivery_in_progress" && existing.deliveryMethod !== "Pickup" && !existing.deliveryAgentTrackingToken) {
+        updateData.deliveryAgentTrackingToken = crypto.randomBytes(16).toString("hex");
+      }
+    }
+    if (!Object.keys(updateData).length) return NextResponse.json({ error: "Nothing to update" }, { status: 400 });
+
+    let settlement: { changed: boolean; status: string; amount: number; goodsAmount: number; deliveryFee: number; shopPayout: number; courierPayout: number; cash: boolean } | undefined;
+    let refunded = false;
+    const now = new Date();
+    await prisma.$transaction(async (tx) => {
+      const changed = await tx.order.updateMany({ where: { id: existing.id, status: existing.status }, data: updateData });
+      if (changed.count !== 1) throw new Error("order_transition_conflict");
+      if (next === "delivery_in_progress" && existing.delivery) {
+        await tx.orderDelivery.update({ where: { orderId: existing.id }, data: { dispatchedAt: now, stage: "picked_up" } });
+      }
+      if (next === "delivered" && existing.delivery) {
+        await tx.orderDelivery.update({ where: { orderId: existing.id }, data: { deliveredAt: now, stage: "delivered" } });
+      }
+      if (next === "cancelled") {
+        if (existing.delivery) await tx.orderDelivery.update({ where: { orderId: existing.id }, data: { cancelledAt: now, stage: "cancelled" } });
+        const refund = await tx.orderEscrow.updateMany({ where: { orderId: existing.id, status: "Held" }, data: { status: "Refunded", refundedAt: now } });
+        refunded = refund.count === 1;
+        const restock = await tx.order.updateMany({ where: { id: existing.id, inventoryRestockedAt: null }, data: { inventoryRestockedAt: now } });
+        if (restock.count === 1) {
+          for (const item of existing.items) await tx.product.update({ where: { id: item.productId }, data: { stock: { increment: item.quantity }, isAvailable: true } });
         }
       }
-      update.status = next;
-
-      // The agent's tracking link is minted when a delivery order leaves the shop.
-      // Pickup orders never carry one: there is no agent to follow.
-      if (
-        next === "delivery_in_progress" &&
-        existing.deliveryMethod !== "pickup" &&
-        !existing.deliveryAgent?.trackingToken
-      ) {
-        update["deliveryAgent.trackingToken"] = crypto.randomBytes(16).toString("hex");
+      if (next === "completed") {
+        if (existing.escrow?.status === "Held") {
+          const goodsAmount = Number(existing.escrow.goodsAmount);
+          const deliveryAmount = Number(existing.escrow.deliveryFee);
+          const released = await tx.orderEscrow.updateMany({
+            where: { orderId: existing.id, status: "Held" },
+            data: { status: "Released", shopPayout: goodsAmount, courierPayout: deliveryAmount, releasedAt: now },
+          });
+          settlement = { changed: released.count === 1, status: "released", amount: Number(existing.escrow.amount), goodsAmount, deliveryFee: deliveryAmount, shopPayout: goodsAmount, courierPayout: deliveryAmount, cash: false };
+        } else if (existing.escrow?.status === "Cash") {
+          const cashRelease = await tx.orderEscrow.updateMany({ where: { orderId: existing.id, status: "Cash", releasedAt: null }, data: { releasedAt: now } });
+          settlement = { changed: cashRelease.count === 1, status: "cash", amount: Number(existing.escrow.amount), goodsAmount: Number(existing.escrow.goodsAmount), deliveryFee: 0, shopPayout: Number(existing.escrow.goodsAmount), courierPayout: 0, cash: true };
+        }
+        const sale = await tx.order.updateMany({ where: { id: existing.id, saleRecordedAt: null }, data: { saleRecordedAt: now } });
+        if (sale.count === 1) {
+          for (const item of existing.items) await tx.product.update({ where: { id: item.productId }, data: { soldCount: { increment: item.quantity }, lastSoldAt: now } });
+          await tx.shop.update({ where: { id: existing.shopId }, data: { totalSales: { increment: 1 }, totalRevenue: { increment: existing.total } } });
+        }
       }
+    }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+
+    if (
+      existing.deliveryMethod === "Pickup" &&
+      (next === "delivered" || next === "completed" || next === "cancelled")
+    ) {
+      clearPickupProximity(existing.id);
     }
 
-    if (Object.keys(update).length === 0) {
-      return NextResponse.json({ error: "Nothing to update" }, { status: 400 });
+    if (pickupLocationUpdate || body.stopSharingPickupLocation) {
+      const locationUpdate = pickupLocationUpdate;
+      const sharing = locationUpdate !== null;
+      if (locationUpdate) {
+        recordPickupLocation(existing.id, locationUpdate);
+      } else {
+        clearPickupProximity(existing.id);
+      }
+      const distanceKm = locationUpdate && existing.shop.latitude !== null && existing.shop.longitude !== null
+        ? distanceBetweenKm(
+            { lat: existing.shop.latitude, lng: existing.shop.longitude },
+            locationUpdate
+          )
+        : undefined;
+      const proximity = typeof distanceKm === "number"
+        ? getPickupProximity(existing.id, distanceKm)
+        : { speedKmh: null, etaMinutes: null };
+      emitPickupLocationUpdated({
+        orderId: existing.id,
+        customerId: existing.customerId,
+        shopOwnerId: existing.shop.ownerId,
+        updatedAt: new Date().toISOString(),
+        sharing,
+        distanceKm,
+        speedKmh: proximity.speedKmh,
+        etaMinutes: proximity.etaMinutes,
+      });
     }
 
-    const order = await Order.findByIdAndUpdate(id, { $set: update }, { new: true }).lean();
-    if (!order) {
-      return NextResponse.json({ error: "Order not found" }, { status: 404 });
-    }
-
-    let courier:
-      | { name: string; phone: string; etaMinutes: number; mock: boolean }
-      | undefined;
+    let courier: { name: string; phone: string; etaMinutes: number; mock: boolean } | undefined;
     let bookingError: string | undefined;
-    let refunded = false;
     let deliveryCancelled = false;
-    let settlement:
-      | { status: string; amount: number; shopPayout: number; courierPayout: number; cash: boolean }
-      | undefined;
-
-    // Shop confirmed a delivery: book Yango now, not at checkout. Nothing is
-    // charged to the courier until the shop has accepted the order.
-    if (next === "approved" && existing.deliveryMethod === "yango") {
-      const customer = await User.findById(existing.customerId).select("firstName lastName").lean();
-      const customerName =
-        [customer?.firstName, customer?.lastName].filter(Boolean).join(" ") || "Customer";
+    if (DELIVERY_INTEGRATION_ENABLED && next === "approved" && existing.deliveryMethod === "Yango" && existing.delivery) {
       try {
         const booked = await bookOrderCourier({
-          id: order._id.toString(),
+          id: existing.id,
           provider: "yango",
-          shopName: shop?.name || "Shop",
-          shopPhone: shop?.contact?.phone,
-          customerName,
+          shopName: existing.shop.name,
+          shopPhone: existing.shop.contactPhone,
+          customerName: `${existing.customer.firstName} ${existing.customer.lastName}`.trim() || "Customer",
           customerPhone: existing.customerPhone || "",
-          deliveryAddress: existing.deliveryAddress,
-          note: existing.notes,
-          pickup: existing.delivery?.pickup,
-          dropoff: existing.delivery?.dropoff,
-          distanceKm: existing.delivery?.distanceKm,
-          trackingToken: existing.deliveryAgent?.trackingToken,
+          deliveryAddress: existing.deliveryAddress || undefined,
+          note: existing.notes || undefined,
+          pickup: existing.delivery.pickupLat === null || existing.delivery.pickupLng === null ? undefined : { lat: Number(existing.delivery.pickupLat), lng: Number(existing.delivery.pickupLng) },
+          dropoff: existing.delivery.dropoffLat === null || existing.delivery.dropoffLng === null ? undefined : { lat: Number(existing.delivery.dropoffLat), lng: Number(existing.delivery.dropoffLng) },
+          distanceKm: existing.delivery.distanceKm === null ? undefined : Number(existing.delivery.distanceKm),
+          trackingToken: existing.deliveryAgentTrackingToken || undefined,
         });
-        await Order.updateOne(
-          { _id: order._id },
-          {
-            $set: bookingUpdateFields(booked.booking, booked.trackingToken),
-            $unset: { "delivery.error": "" },
-          }
-        );
-        courier = {
-          name: booked.booking.agent.name,
-          phone: booked.booking.agent.phone,
-          etaMinutes: booked.booking.etaMinutes,
-          mock: booked.booking.mock,
-        };
+        const booking = booked.booking;
+        await prisma.$transaction(async (tx) => {
+          const moved = await tx.order.updateMany({ where: { id: existing.id, status: "Approved" }, data: { status: "AgentAssigned", deliveryAgentTrackingToken: booked.trackingToken, deliveryAgentName: booking.agent.name, deliveryAgentPhone: booking.agent.phone, deliveryAgentVehicle: booking.agent.vehicle, deliveryAgentPlate: booking.agent.plate } });
+          if (moved.count) await tx.orderDelivery.update({ where: { orderId: existing.id }, data: { provider: "Yango", externalId: booking.externalId, stage: booking.stage, trackingUrl: booking.trackingUrl, etaMinutes: booking.etaMinutes, bookedAt: new Date(), isMock: booking.mock, pickupLat: booking.pickup.lat, pickupLng: booking.pickup.lng, dropoffLat: booking.dropoff.lat, dropoffLng: booking.dropoff.lng } });
+        });
+        courier = { name: booking.agent.name, phone: booking.agent.phone, etaMinutes: booking.etaMinutes, mock: booking.mock };
       } catch (cause) {
-        bookingError =
-          cause instanceof Error ? cause.message : "The Yango courier could not be booked";
-        // The order stays approved: the shop can retry without losing the sale.
-        await Order.updateOne(
-          { _id: order._id },
-          { $set: { "delivery.stage": "failed", "delivery.error": bookingError.slice(0, 300) } }
-        );
+        bookingError = cause instanceof Error ? cause.message : "The Yango courier could not be booked";
+        await prisma.orderDelivery.update({ where: { orderId: existing.id }, data: { stage: "failed", errorMessage: bookingError.slice(0, 300) } });
       }
     }
-
-    // Shop handed the parcel to the courier.
-    if (next === "delivery_in_progress" && existing.deliveryMethod !== "pickup") {
-      await Order.updateOne(
-        { _id: order._id },
-        { $set: { "delivery.dispatchedAt": new Date(), "delivery.stage": "picked_up" } }
-      );
-    }
-
-    if (next === "delivered") {
-      await Order.updateOne(
-        { _id: order._id },
-        { $set: { "delivery.stage": "delivered", "delivery.deliveredAt": new Date() } }
-      );
-    }
-
-    if (next === "cancelled") {
-      if (existing.deliveryMethod !== "pickup") {
-        if (existing.delivery?.externalId) {
-          await cancelDelivery(
-            existing.delivery.provider === "indrive" ? "indrive" : "yango",
-            existing.delivery.externalId
-          )
-            .then(() => {
-              deliveryCancelled = true;
-            })
-            .catch((error) => console.error("Courier cancellation failed:", error));
-        }
-        await Order.updateOne(
-          { _id: order._id },
-          { $set: { "delivery.stage": "cancelled", "delivery.cancelledAt": new Date() } }
-        );
-      }
-      // Anything still in escrow goes back to the customer.
-      refunded = await refundOrderPayment(order._id);
-    }
-
-    if (next === "completed") {
-      // The customer confirmed receipt: release escrow, then record the sale so
-      // the shop's numbers and stock are already correct when the page reloads.
-      settlement = await settleOrderPayment(order._id);
-      await recordSale(order._id);
+    if (DELIVERY_INTEGRATION_ENABLED && next === "cancelled" && existing.delivery?.externalId) {
+      await cancelDelivery("yango", existing.delivery.externalId).then(() => { deliveryCancelled = true; }).catch((error) => console.error("Courier cancellation failed:", error));
     }
 
     if (next) {
-      const orderRef = `#${order._id.toString().slice(-6).toUpperCase()}`;
+      const orderRef = `#${existing.id.slice(-6).toUpperCase()}`;
       const customerId = existing.customerId.toString();
-      const shopOwnerId = shop?.ownerId?.toString();
-      const shopName = shop?.name || "The shop";
-      const cancellationActor =
-        session.role === "admin" ? "An administrator" : isShopOwner ? shopName : "The customer";
+      const shopOwnerId = existing.shop.ownerId?.toString();
+      const shopName = existing.shop.name || "The shop";
+      const cancellationActor = session.role === "admin" ? "An administrator" : isShopOwner ? shopName : "The customer";
 
       type Notice = Parameters<typeof createNotification>[0];
       const notices: Notice[] = [];
@@ -782,7 +713,7 @@ export async function PUT(request: NextRequest) {
             title: `Order cancelled ${orderRef}`,
             message: `${cancellationActor} cancelled this order. Reason: ${cancellationReason}.${refunded ? " Your escrow payment has been refunded." : ""} You can place it again from the shop.`,
             actionUrl: "/customer/orders",
-            relatedId: order._id.toString(),
+            relatedId: existing.id,
           });
         }
         if (!byShop && shopOwnerId) {
@@ -792,59 +723,59 @@ export async function PUT(request: NextRequest) {
             title: `Order cancelled ${orderRef}`,
             message: `The customer cancelled this order. Reason: ${cancellationReason}.${deliveryCancelled ? " The courier booking was cancelled." : ""}${refunded ? " The escrow payment was refunded." : ""}`,
             actionUrl: "/shop/orders",
-            relatedId: order._id.toString(),
+            relatedId: existing.id,
           });
         }
-      } else if (next === "approved" && customerId) {
-        const pickup = existing.deliveryMethod === "pickup";
+      } else if (next === "approved") {
+        const pickup = existing.deliveryMethod === "Pickup";
         notices.push({
-          userId: customerId,
+          userId: existing.customerId,
           type: "order",
           title: pickup ? `Ready for pickup ${orderRef}` : `Order confirmed ${orderRef}`,
           message: pickup
             ? `${shopName} confirmed your order and it is ready to collect. Open the order for the shop's Google Maps pin and share your location so they know when you arrive.`
             : courier
-              ? `${shopName} confirmed your order. ${courier.name} is riding to the shop now — follow the courier live on your order.`
+              ? `${shopName} confirmed your order. ${courier.name} is riding to the shop now -- follow the courier live on your order.`
               : `${shopName} confirmed your order. A Yango courier is being arranged; you will be able to track it from the order.`,
           actionUrl: "/customer/orders",
-          relatedId: order._id.toString(),
+          relatedId: existing.id,
         });
-      } else if (next === "delivery_in_progress" && customerId) {
+      } else if (next === "delivery_in_progress" && existing.customerId) {
         notices.push({
-          userId: customerId,
+          userId: existing.customerId,
           type: "order",
           title: `Order dispatched ${orderRef}`,
-          message: `${shopName} handed your parcel to the courier. ${existing.delivery?.trackingUrl ? "Follow the trip in the Yango app or " : ""}open the order to watch it move.`,
+          message: `${existing.shop.name} handed your parcel to the courier. ${existing.delivery?.trackingUrl ? "Follow the trip in the Yango app or " : ""}open the order to watch it move.`,
           actionUrl: "/customer/orders",
-          relatedId: order._id.toString(),
+          relatedId: existing.id,
         });
       } else if (next === "delivered") {
-        const pickup = existing.deliveryMethod === "pickup";
-        if (customerId) {
+        const pickup = existing.deliveryMethod === "Pickup";
+        if (existing.customerId) {
           notices.push({
-            userId: customerId,
+            userId: existing.customerId,
             type: "order",
             title: pickup ? `Order handed over ${orderRef}` : `Order delivered ${orderRef}`,
             message: pickup
-              ? `${shopName} handed over your order. Confirm you collected it to close the sale.`
-              : `Your order from ${shopName} arrived. Confirm you received the parcel to release the payment.`,
+              ? `${existing.shop.name} handed over your order. Confirm you collected it to close the sale.`
+              : `Your order from ${existing.shop.name} arrived. Confirm you received the parcel to release the payment.`,
             actionUrl: "/customer/orders",
-            relatedId: order._id.toString(),
+            relatedId: existing.id,
           });
         }
-        if (shopOwnerId) {
+        if (existing.shop.ownerId) {
           notices.push({
-            userId: shopOwnerId,
+            userId: existing.shop.ownerId,
             type: "order",
             title: pickup ? `Goods handed over ${orderRef}` : `Order delivered ${orderRef}`,
             message: pickup
               ? "You marked the goods as handed over. Waiting for the customer to confirm the sale."
               : "The courier completed this trip. Waiting for the customer to confirm receipt.",
             actionUrl: "/shop/orders",
-            relatedId: order._id.toString(),
+            relatedId: existing.id,
           });
         }
-      } else if (next === "completed" && shopOwnerId) {
+      } else if (next === "completed" && existing.shop.ownerId) {
         const payoutNote = settlement
           ? settlement.cash
             ? `Cash of K${settlement.amount.toLocaleString()} marked collected.`
@@ -853,12 +784,12 @@ export async function PUT(request: NextRequest) {
               : "Payment already settled."
           : "";
         notices.push({
-          userId: shopOwnerId,
+          userId: existing.shop.ownerId,
           type: "order",
           title: `Order completed ${orderRef}`,
-          message: `The customer confirmed receipt. Sale of K${Number(order.total).toLocaleString()} recorded, stock updated. ${payoutNote}`.trim(),
+          message: `The customer confirmed receipt. Sale of K${Number(existing.total).toLocaleString()} recorded, stock updated. ${payoutNote}`.trim(),
           actionUrl: "/shop/orders",
-          relatedId: order._id.toString(),
+          relatedId: existing.id,
         });
       }
 
@@ -869,30 +800,8 @@ export async function PUT(request: NextRequest) {
       }
     }
 
-    // Re-read so the response reflects the courier booking, dispatch timestamps
-    // and settlement that just happened in the steps above.
-    const fresh = await Order.findById(id).lean();
-    if (next && fresh) {
-      emitOrderStatusChanged({
-        orderId: fresh._id.toString(),
-        customerId: fresh.customerId.toString(),
-        shopOwnerId: shop?.ownerId?.toString(),
-        status: normalizeOrderStatus(fresh.status),
-        previousStatus: current,
-        deliveryMethod: fresh.deliveryMethod,
-        actorId: session.id,
-        cancellationReason: fresh.cancellation?.reason,
-      });
-    }
-
     return NextResponse.json({
-      order: fresh
-        ? {
-            ...fresh,
-            id: fresh._id.toString(),
-            status: normalizeOrderStatus(fresh.status),
-          }
-        : null,
+      order: serializeOrder(existing, session.role === "admin" ? "admin" : isShopOwner ? "owner" : "customer"),
       courier,
       bookingError,
       refunded,
@@ -900,6 +809,9 @@ export async function PUT(request: NextRequest) {
       settlement,
     });
   } catch (error) {
+    if (error instanceof Error && error.message === "order_transition_conflict") {
+      return NextResponse.json({ error: transitionError }, { status: 409 });
+    }
     console.error("Orders PUT error:", error);
     return NextResponse.json({ error: "Failed to update order" }, { status: 500 });
   }

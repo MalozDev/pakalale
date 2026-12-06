@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { uploadToCloudinary } from "@/lib/cloudinary";
+import { getSessionUser } from "@/lib/session";
 
 export const maxDuration = 60; // Vercel: allow up to 60s for large uploads
 
@@ -9,8 +10,19 @@ export const maxDuration = 60; // Vercel: allow up to 60s for large uploads
  */
 export async function POST(request: NextRequest) {
   try {
+    const session = await getSessionUser(request);
+    if (!session) {
+      return NextResponse.json({ error: "Not signed in" }, { status: 401 });
+    }
+
+    const contentLength = Number(request.headers.get("content-length"));
+    if (Number.isFinite(contentLength) && contentLength > 52 * 1024 * 1024) {
+      return NextResponse.json({ error: "Upload request is too large" }, { status: 413 });
+    }
+
     const formData = await request.formData();
-    const file = formData.get("file") as File | null;
+    const fileValue = formData.get("file");
+    const file = fileValue instanceof File ? fileValue : null;
     const folder = (formData.get("folder") as string) || "pakalale";
     const resourceType = (formData.get("type") as string) || "auto";
 

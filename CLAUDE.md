@@ -2,7 +2,7 @@
 
 # Pakalale Marketplace
 
-Local-market trading platform: a public storefront (products, cart, wishlist, checkout), a community feed, buyer–seller chat with "deals", and dashboards for customers, shop owners and admins. Next.js 16 App Router + React 19, MongoDB via Mongoose, Socket.IO for realtime, Cloudinary for media, Tailwind v4 + shadcn (`base-nova` style on `@base-ui/react`).
+Local-market trading platform: a public storefront (products, cart, wishlist, checkout), a community feed, buyer–seller chat with "deals", and dashboards for customers, shop owners and admins. Next.js 16 App Router + React 19, PostgreSQL via Prisma 7, Socket.IO for realtime, Cloudinary for media, Tailwind v4 + shadcn (`base-nova` style on `@base-ui/react`).
 
 Next.js 16 differs from older versions. Read `node_modules/next/dist/docs/` before using a Next API you are unsure of. There is no route middleware file (`proxy.ts`); auth gating is done in the route-group layouts and in each API route via `requireSession`.
 
@@ -14,18 +14,23 @@ npm run build        # next build
 npm start            # tsx server.ts with the production build
 npm run lint         # eslint
 npx tsc --noEmit     # type check (CI runs this, then build)
-npx tsx scripts/<name>.ts   # one-off DB scripts: ensure-indexes, cleanup-duplicate-chats, migrate-images, bench-api
+npm run db:validate  # validate the Prisma schema
+npm run db:generate  # generate Prisma Client
+npm run db:migrate   # create a development migration
+npm run db:seed      # seed baseline location/platform defaults
+npm run db:create-admin # provision admin with ADMIN_SEED_* variables
+npx tsx scripts/bench-api.ts # benchmark public API endpoints
 ```
 
 There is no test suite. CI (`.github/workflows/test.yml`) runs type check and build only.
 
-**The local `.env` points at a shared MongoDB Atlas cluster.** Do not run scripts, seeders or flows that write data against it unless the user asks.
+The app uses PostgreSQL only. Never commit `.env` or print connection credentials. The disposable legacy dataset is not migrated.
 
 ## Environment
 
 `.env` is loaded by `server.ts` (`dotenv`, override). Variables used:
 
-- `MONGODB_URI` (falls back to `mongodb://localhost:27017/pakalale`)
+- `DATABASE_URL` (PostgreSQL connection string; Prisma CLI loads it from `prisma.config.ts`)
 - `NEXTAUTH_SECRET` signs the session JWT. Required; `sessionToken.ts` throws without it.
 - `NEXTAUTH_URL` / `APP_URL` are the base URL for email links.
 - `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` for uploads.
@@ -70,11 +75,11 @@ Route groups in parentheses do not appear in URLs.
 
 `PROJECT_DOCUMENTATION.md` has a page-by-page table, but parts of it are outdated.
 
-### Data (`src/models`)
+### Data (`prisma/schema.prisma`)
 
-Mongoose models: User, Shop, Product, Order, Message (exports `Chat` too), FeedPost (also exports `Location`), FeedEvent, Notification, Review, DemandRecord, SearchHistory, ProductView, ShopView, NewsletterSubscriber. `connectToDatabase()` in `src/lib/mongodb.ts` caches the connection on `global` and imports models so `populate()` works. Call it at the top of every route handler. Helpers include `lib/notifications.ts` (creates notifications), `lib/cloudinary.ts` + `api/upload` + `hooks/useUpload.ts` (media), and `lib/product.ts`.
+PostgreSQL is the only application database. Prisma models and migrations are under `prisma/`; `src/lib/prisma.ts` provides the shared Prisma Client using the PostgreSQL driver adapter. All route handlers and helpers use Prisma. Helpers include `lib/notifications.ts` (PostgreSQL persistence plus realtime unread events), `lib/cloudinary.ts` + `api/upload` + `hooks/useUpload.ts` (media), and `lib/product.ts`.
 
-API conventions: return `NextResponse.json({ error, code? }, { status })` on failure, and escape user input before using it in a `$regex` (see `api/products`). Checkout recomputes prices and stock on the server. It only applies promotions set by the shop owner. Never trust client prices. Delivery options and fees live in `src/lib/delivery.ts`. Each order belongs to one shop and carries one delivery fee: the server stores `subtotal`, `deliveryMethod`, `deliveryFee`, and `total = subtotal + deliveryFee`. It also copies the delivery details into `notes`, because the seller order screen shows notes.
+API conventions: return `NextResponse.json({ error, code? }, { status })` on failure. Checkout recomputes prices and reserves stock transactionally in PostgreSQL. Never trust client prices. Delivery options and fees live in `src/lib/delivery.ts`. Each order belongs to one shop and carries one delivery fee: store `subtotal`, `deliveryMethod`, `deliveryFee`, and `total = subtotal + deliveryFee`.
 
 ### Client
 
