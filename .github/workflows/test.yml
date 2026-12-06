@@ -28,3 +28,5 @@ jobs:
       
     - name: Build
       run: npm run build
+      env:
+        DATABASE_URL: postgresql://build:build@127.0.0.1:5432/build
