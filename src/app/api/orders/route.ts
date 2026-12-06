@@ -14,6 +14,7 @@ import {
   verifyQuote,
 } from "@/lib/delivery/pricing";
 import { refundOrderPayment, settleOrderPayment } from "@/lib/escrow";
+import { emitOrderStatusChanged } from "@/lib/orderRealtime";
 import {
   canCancelOrder,
   isOrderStatus,
@@ -454,6 +455,15 @@ export async function POST(request: NextRequest) {
       }),
     ]).catch((error) => console.error("Order placed notifications failed:", error));
 
+    emitOrderStatusChanged({
+      orderId: order._id.toString(),
+      customerId,
+      shopOwnerId: shop.ownerId.toString(),
+      status: order.status,
+      deliveryMethod,
+      actorId: customerId,
+    });
+
     return NextResponse.json({ order: { ...order.toObject(), id: order._id.toString() } }, { status: 201 });
   } catch (error) {
     console.error("Orders POST error:", error);
@@ -463,6 +473,7 @@ export async function POST(request: NextRequest) {
 
 interface TransitionInput {
   status?: unknown;
+  cancellationReason?: unknown;
   deliveryAgent?: { name?: unknown; phone?: unknown };
   customerLocation?: unknown;
 }
@@ -593,6 +604,22 @@ export async function PUT(request: NextRequest) {
         if (!canCancelOrder(current)) {
           return NextResponse.json({ error: TRANSITION_ERROR }, { status: 409 });
         }
+        const cancellationReason =
+          typeof body.cancellationReason === "string"
+            ? body.cancellationReason.trim().slice(0, 500)
+            : "";
+        if (!cancellationReason) {
+          return NextResponse.json(
+            { error: "Please provide a reason for cancelling this order" },
+            { status: 400 }
+          );
+        }
+        update.cancellation = {
+          side: isAdmin ? "admin" : isShopOwner ? "shop" : "customer",
+          actorId: new mongoose.Types.ObjectId(session.id),
+          reason: cancellationReason,
+          createdAt: new Date(),
+        };
       } else if (next === "completed") {
         // Only the customer closes the loop, and only once the goods arrived.
         if (!isAdmin && !isCustomer) return forbidden();
@@ -739,18 +766,21 @@ export async function PUT(request: NextRequest) {
       const customerId = existing.customerId.toString();
       const shopOwnerId = shop?.ownerId?.toString();
       const shopName = shop?.name || "The shop";
+      const cancellationActor =
+        session.role === "admin" ? "An administrator" : isShopOwner ? shopName : "The customer";
 
       type Notice = Parameters<typeof createNotification>[0];
       const notices: Notice[] = [];
 
       if (next === "cancelled") {
+        const cancellationReason = String(body.cancellationReason).trim().slice(0, 500);
         const byShop = isShopOwner || session.role === "admin";
         if (byShop && customerId) {
           notices.push({
             userId: customerId,
             type: "order",
             title: `Order cancelled ${orderRef}`,
-            message: `${shopName} cancelled this order.${refunded ? " Your escrow payment has been refunded." : ""} You can place it again from the shop.`,
+            message: `${cancellationActor} cancelled this order. Reason: ${cancellationReason}.${refunded ? " Your escrow payment has been refunded." : ""} You can place it again from the shop.`,
             actionUrl: "/customer/orders",
             relatedId: order._id.toString(),
           });
@@ -760,7 +790,7 @@ export async function PUT(request: NextRequest) {
             userId: shopOwnerId,
             type: "order",
             title: `Order cancelled ${orderRef}`,
-            message: `The customer cancelled this order.${deliveryCancelled ? " The courier booking was cancelled." : ""}${refunded ? " The escrow payment was refunded." : ""}`,
+            message: `The customer cancelled this order. Reason: ${cancellationReason}.${deliveryCancelled ? " The courier booking was cancelled." : ""}${refunded ? " The escrow payment was refunded." : ""}`,
             actionUrl: "/shop/orders",
             relatedId: order._id.toString(),
           });
@@ -842,6 +872,19 @@ export async function PUT(request: NextRequest) {
     // Re-read so the response reflects the courier booking, dispatch timestamps
     // and settlement that just happened in the steps above.
     const fresh = await Order.findById(id).lean();
+    if (next && fresh) {
+      emitOrderStatusChanged({
+        orderId: fresh._id.toString(),
+        customerId: fresh.customerId.toString(),
+        shopOwnerId: shop?.ownerId?.toString(),
+        status: normalizeOrderStatus(fresh.status),
+        previousStatus: current,
+        deliveryMethod: fresh.deliveryMethod,
+        actorId: session.id,
+        cancellationReason: fresh.cancellation?.reason,
+      });
+    }
+
     return NextResponse.json({
       order: fresh
         ? {

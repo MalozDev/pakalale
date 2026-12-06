@@ -77,6 +77,13 @@ export interface IOrderDeliveryAgent {
   trackingToken?: string;
 }
 
+export interface IOrderCancellation {
+  side: "customer" | "shop" | "admin";
+  actorId: mongoose.Types.ObjectId;
+  reason: string;
+  createdAt: Date;
+}
+
 export interface IOrder extends Document {
   _id: mongoose.Types.ObjectId;
   customerId: mongoose.Types.ObjectId;
@@ -93,6 +100,7 @@ export interface IOrder extends Document {
   commissionRate?: number;
   locationSlug?: string;
   adminNotes?: string;
+  cancellation?: IOrderCancellation;
   customerPhone?: string;
   deliveryAddress?: string;
   notes?: string;
@@ -154,6 +162,12 @@ const OrderSchema = new Schema<IOrder>(
     commissionRate: { type: Number, min: 0 },
     locationSlug: { type: String },
     adminNotes: { type: String },
+    cancellation: {
+      side: { type: String, enum: ["customer", "shop", "admin"] },
+      actorId: { type: Schema.Types.ObjectId, ref: "User" },
+      reason: { type: String, trim: true, maxlength: 500 },
+      createdAt: { type: Date },
+    },
     notes: { type: String },
     deliveryAgent: {
       name: { type: String, trim: true },

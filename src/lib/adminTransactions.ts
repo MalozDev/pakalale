@@ -1,6 +1,82 @@
 import PlatformConfig from "@/models/PlatformConfig";
+import { normalizeOrderStatus } from "@/lib/orderStatus";
 
 export type NormalizedTxStatus = "successful" | "pending" | "failed" | "refunded";
+export type PendingTransactionParty = "shop" | "customer" | "courier";
+
+export interface PendingTransactionStage {
+  stage: string;
+  party: PendingTransactionParty;
+  reason: string;
+}
+
+export function getPendingTransactionStage(order: {
+  status?: string;
+  paymentStatus?: string;
+  deliveryMethod?: string;
+  delivery?: { error?: string; stage?: string };
+}): PendingTransactionStage {
+  if (order.paymentStatus === "pending") {
+    return {
+      stage: "Payment confirmation pending",
+      party: "customer",
+      reason: "Payment confirmation has not been received.",
+    };
+  }
+
+  switch (normalizeOrderStatus(order.status)) {
+    case "order_placed":
+      return {
+        stage: "Awaiting shop confirmation",
+        party: "shop",
+        reason: "The shop has not confirmed this order yet.",
+      };
+    case "approved":
+      if (order.deliveryMethod === "pickup") {
+        return {
+          stage: "Ready for customer pickup",
+          party: "customer",
+          reason: "The customer has not collected the order yet.",
+        };
+      }
+      if (order.delivery?.error || order.delivery?.stage === "failed") {
+        return {
+          stage: "Courier booking failed; shop action required",
+          party: "shop",
+          reason: order.delivery.error || "Courier booking failed. The shop needs to retry or arrange delivery.",
+        };
+      }
+      return {
+        stage: "Awaiting courier assignment",
+        party: "courier",
+        reason: "A courier has not been assigned yet.",
+      };
+    case "agent_assigned":
+      return {
+        stage: "Courier pickup in progress",
+        party: "courier",
+        reason: "The courier has not picked up the order yet.",
+      };
+    case "delivery_in_progress":
+      return {
+        stage: "Delivery in progress",
+        party: "courier",
+        reason: "The courier is still delivering the order.",
+      };
+    case "delivered":
+      return {
+        stage: "Awaiting customer confirmation",
+        party: "customer",
+        reason: "The customer has not confirmed receipt yet.",
+      };
+    default:
+      return {
+        stage: "Payment confirmation pending",
+        party: "customer",
+        reason: "The payment or order status has not been confirmed.",
+      };
+  }
+}
 
 export async function getPlatformRates() {
   const cfg = await PlatformConfig.findOne({ key: "default" }).lean();

@@ -12,38 +12,65 @@ export async function GET(request: NextRequest) {
 
     await connectToDatabase();
 
-    const [pendingShops, infoRequestedShops, recentFailedOrders, recentHeldOrders, recentSuspendedUsers] =
-      await Promise.all([
-        Shop.find({ status: "pending" })
-          .sort({ createdAt: -1 })
-          .limit(8)
-          .select("name locationId createdAt verificationDocuments")
-          .lean(),
-        Shop.find({ infoRequestedAt: { $exists: true } })
-          .sort({ infoRequestedAt: -1 })
-          .limit(5)
-          .select("name infoRequestedAt")
-          .lean(),
-        Order.find({ $or: [{ paymentStatus: "failed" }, { status: "cancelled" }] })
-          .sort({ updatedAt: -1 })
-          .limit(6)
-          .select("total status paymentStatus escrow updatedAt")
-          .lean(),
-        Order.find({ "escrow.status": "held" })
-          .sort({ createdAt: -1 })
-          .limit(5)
-          .select("total escrow createdAt")
-          .lean(),
-        User.find({ status: "suspended" })
-          .sort({ suspendedAt: -1 })
-          .limit(4)
-          .select("firstName lastName email suspendedAt")
-          .lean(),
-      ]);
+    const pendingShopQuery = { status: "pending", infoRequestedAt: { $exists: false } } as const;
+    const infoRequestedQuery = { status: "pending", infoRequestedAt: { $exists: true } } as const;
+    const failedOrderQuery = { paymentStatus: "failed" } as const;
+    const heldOrderQuery = { "escrow.status": "held", paymentStatus: { $ne: "failed" } } as const;
+    const suspendedUserQuery = { status: "suspended" } as const;
+
+    const [
+      pendingShopCount,
+      infoRequestedCount,
+      failedOrderCount,
+      heldOrderCount,
+      suspendedUserCount,
+      pendingShops,
+      infoRequestedShops,
+      recentFailedOrders,
+      recentHeldOrders,
+      recentSuspendedUsers,
+    ] = await Promise.all([
+      Shop.countDocuments(pendingShopQuery),
+      Shop.countDocuments(infoRequestedQuery),
+      Order.countDocuments(failedOrderQuery),
+      Order.countDocuments(heldOrderQuery),
+      User.countDocuments(suspendedUserQuery),
+      Shop.find(pendingShopQuery)
+        .sort({ createdAt: -1 })
+        .limit(50)
+        .select("name locationId createdAt verificationDocuments")
+        .lean(),
+      Shop.find(infoRequestedQuery)
+        .sort({ infoRequestedAt: -1 })
+        .limit(50)
+        .select("name locationId infoRequestedAt")
+        .lean(),
+      Order.find(failedOrderQuery)
+        .sort({ updatedAt: -1 })
+        .limit(50)
+        .select("total status paymentStatus escrow updatedAt")
+        .lean(),
+      Order.find(heldOrderQuery)
+        .sort({ createdAt: -1 })
+        .limit(50)
+        .select("total escrow createdAt")
+        .lean(),
+      User.find(suspendedUserQuery)
+        .sort({ suspendedAt: -1 })
+        .limit(50)
+        .select("firstName lastName email suspendedAt")
+        .lean(),
+    ]);
 
     const alerts: Array<{
       id: string;
-      kind: "shop_verification" | "new_shop" | "failed_tx" | "held_tx" | "suspended_user";
+      kind:
+        | "shop_verification"
+        | "new_shop"
+        | "shop_info_requested"
+        | "failed_tx"
+        | "held_tx"
+        | "suspended_user";
       title: string;
       message: string;
       href: string;
@@ -69,11 +96,23 @@ export async function GET(request: NextRequest) {
       });
     }
 
+    for (const s of infoRequestedShops) {
+      alerts.push({
+        id: `shop-info-${s._id.toString()}`,
+        kind: "shop_info_requested",
+        title: "Awaiting Shop Response",
+        message: `${s.name} (${s.locationId || "No location"}) has been asked to provide more information`,
+        href: "/admin/shops?status=pending",
+        severity: "info",
+        timestamp: s.infoRequestedAt || new Date(),
+      });
+    }
+
     for (const o of recentFailedOrders) {
       alerts.push({
         id: `tx-fail-${o._id.toString()}`,
         kind: "failed_tx",
-        title: o.paymentStatus === "failed" ? "Failed Transaction" : "Cancelled Order",
+        title: "Failed Transaction",
         message: `Order ${o.escrow?.reference || o._id.toString().slice(-6).toUpperCase()} (K${o.total}) needs review`,
         href: "/admin/transactions",
         severity: "error",
@@ -108,11 +147,18 @@ export async function GET(request: NextRequest) {
     alerts.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
 
     return NextResponse.json({
-      count: pendingShops.length + recentFailedOrders.length,
-      pendingVerifications: pendingShops.length,
-      infoRequestedCount: infoRequestedShops.length,
-      failedTransactions: recentFailedOrders.length,
-      alerts: alerts.slice(0, 20),
+      count:
+        pendingShopCount +
+        infoRequestedCount +
+        failedOrderCount +
+        heldOrderCount +
+        suspendedUserCount,
+      pendingVerifications: pendingShopCount,
+      infoRequestedCount,
+      failedTransactions: failedOrderCount,
+      heldTransactions: heldOrderCount,
+      suspendedUsers: suspendedUserCount,
+      alerts,
     });
   } catch (error) {
     console.error("Admin notifications error:", error);

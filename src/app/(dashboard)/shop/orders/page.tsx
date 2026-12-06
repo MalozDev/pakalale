@@ -163,6 +163,19 @@ export default function ShopOrdersPage() {
     };
   }, [user?.id]);
 
+  useEffect(() => {
+    if (!user?.id) return;
+    const handleOrderStatusChanged = () => {
+      void getShopOrders(user.id)
+        .then(setOrders)
+        .catch((cause: unknown) => {
+          setError(cause instanceof Error ? cause.message : "Could not refresh orders");
+        });
+    };
+    window.addEventListener("order-status-changed", handleOrderStatusChanged);
+    return () => window.removeEventListener("order-status-changed", handleOrderStatusChanged);
+  }, [user?.id]);
+
   const refreshOrders = async () => {
     if (!user?.id) return;
     setRefreshing(true);
@@ -559,7 +572,19 @@ export default function ShopOrdersPage() {
                         variant="outline"
                         disabled={busyOrder === order.id}
                         className="w-full"
-                        onClick={() => updateOrder(order, { status: "cancelled" }, "Order cancelled. The customer has been notified and any escrow refunded.")}
+                        onClick={() => {
+                          const reason = window.prompt("Why are you cancelling this order?");
+                          if (reason === null) return;
+                          if (!reason.trim()) {
+                            toast.error("Enter a cancellation reason to continue.");
+                            return;
+                          }
+                          void updateOrder(
+                            order,
+                            { status: "cancelled", cancellationReason: reason.trim() },
+                            "Order cancelled. The customer has been notified and any escrow refunded."
+                          );
+                        }}
                       >
                         Cancel order
                       </Button>

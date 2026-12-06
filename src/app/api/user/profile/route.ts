@@ -61,7 +61,7 @@ export async function PUT(request: NextRequest) {
     }
 
     // Only allow updating certain fields
-    const allowedFields = ["firstName", "lastName", "phone", "location", "defaultAddress", "bio", "avatar", "lastActiveAt"];
+    const allowedFields = ["firstName", "lastName", "phone", "location", "defaultAddress", "bio", "avatar"];
     const safeUpdate: Record<string, unknown> = {};
     for (const field of allowedFields) {
       if (updateData[field] !== undefined) {

@@ -41,12 +41,62 @@ interface TransactionRow {
   shopPayout: number;
   paymentMethod: string;
   status: "successful" | "pending" | "failed" | "refunded";
+  pendingStage?: string;
+  pendingParty?: "shop" | "customer" | "courier";
+  pendingPartyName?: string;
+  pendingReason?: string;
+  failureParty?: "shop" | "customer" | "admin" | "payment" | "unknown";
+  failurePartyName?: string;
+  failureReason?: string;
   orderStatus: string;
   escrowStatus: string;
   deliveryMethod: string;
   deliveryAddress: string;
   adminNotes: string;
   createdAt: string;
+}
+
+type TransactionParty = NonNullable<TransactionRow["pendingParty"] | TransactionRow["failureParty"]>;
+
+function partyLabel(party?: TransactionParty) {
+  switch (party) {
+    case "shop":
+      return "Shop owner";
+    case "customer":
+      return "Customer";
+    case "courier":
+      return "Courier";
+    case "admin":
+      return "Administrator";
+    case "payment":
+      return "Customer payment provider";
+    default:
+      return "Not recorded";
+  }
+}
+
+function partyNameLabel(party?: TransactionParty) {
+  switch (party) {
+    case "shop":
+      return "Shop name";
+    case "customer":
+      return "Customer name";
+    case "courier":
+      return "Courier/agent name";
+    case "admin":
+      return "Administrator";
+    case "payment":
+      return "Payment provider";
+    default:
+      return "Responsible account";
+  }
+}
+
+function partyNameFallback(party?: TransactionParty) {
+  if (party === "payment") return "Provider details were not recorded";
+  if (party === "admin") return "Administrator identity was not recorded";
+  if (party === "unknown") return "Responsible party was not recorded";
+  return "Name unavailable";
 }
 
 interface Summary {
@@ -56,6 +106,11 @@ interface Summary {
   pendingCount: number;
   failedCount: number;
   refundedCount: number;
+  periods: {
+    today: { count: number; amount: number };
+    last7Days: { count: number; amount: number };
+    thisMonth: { count: number; amount: number };
+  };
 }
 
 export default function AdminTransactionsPage() {
@@ -121,6 +176,7 @@ export default function AdminTransactionsPage() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Update failed");
       toast.success("Transaction updated");
+      window.dispatchEvent(new Event("admin-alerts-refresh"));
       setSelected(null);
       setNote("");
       setReloadTick((t) => t + 1);
@@ -170,13 +226,37 @@ export default function AdminTransactionsPage() {
 
       {/* Summary KPIs */}
       {summary && (
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-          <Card><CardContent className="p-3"><p className="text-[11px] text-muted-foreground">Total Value</p><p className="text-lg font-bold">K{summary.totalValue.toLocaleString()}</p></CardContent></Card>
-          <Card><CardContent className="p-3"><p className="text-[11px] text-muted-foreground flex items-center gap-1"><CheckCircle className="h-3 w-3 text-emerald-500" /> Successful</p><p className="text-lg font-bold text-emerald-600">{summary.successfulCount}</p></CardContent></Card>
-          <Card><CardContent className="p-3"><p className="text-[11px] text-muted-foreground flex items-center gap-1"><Clock className="h-3 w-3 text-orange-500" /> Pending</p><p className="text-lg font-bold text-orange-600">{summary.pendingCount}</p></CardContent></Card>
-          <Card><CardContent className="p-3"><p className="text-[11px] text-muted-foreground flex items-center gap-1"><XCircle className="h-3 w-3 text-destructive" /> Failed</p><p className="text-lg font-bold text-destructive">{summary.failedCount}</p></CardContent></Card>
-          <Card><CardContent className="p-3"><p className="text-[11px] text-muted-foreground flex items-center gap-1"><RotateCcw className="h-3 w-3 text-purple-500" /> Refunded</p><p className="text-lg font-bold text-purple-600">{summary.refundedCount}</p></CardContent></Card>
-        </div>
+        <>
+          <div className="space-y-2">
+            <p className="text-[11px] text-muted-foreground">
+              Period totals include all statuses and are independent of the table filters.
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {[
+                { label: "Today", totals: summary.periods.today },
+                { label: "Last 7 days", totals: summary.periods.last7Days },
+                { label: "This month", totals: summary.periods.thisMonth },
+              ].map(({ label, totals }) => (
+                <Card key={label}>
+                  <CardContent className="p-3">
+                    <p className="text-[11px] text-muted-foreground">Transactions · {label}</p>
+                    <p className="text-lg font-bold">{totals.count.toLocaleString()}</p>
+                    <p className="text-[10px] text-muted-foreground">
+                      Gross order value: K{totals.amount.toLocaleString()}
+                    </p>
+                  </CardContent>
+                </Card>
+              ))}
+            </div>
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+            <Card><CardContent className="p-3"><p className="text-[11px] text-muted-foreground">Total Value</p><p className="text-lg font-bold">K{summary.totalValue.toLocaleString()}</p></CardContent></Card>
+            <Card><CardContent className="p-3"><p className="text-[11px] text-muted-foreground flex items-center gap-1"><CheckCircle className="h-3 w-3 text-emerald-500" /> Successful</p><p className="text-lg font-bold text-emerald-600">{summary.successfulCount}</p></CardContent></Card>
+            <Card><CardContent className="p-3"><p className="text-[11px] text-muted-foreground flex items-center gap-1"><Clock className="h-3 w-3 text-orange-500" /> Pending</p><p className="text-lg font-bold text-orange-600">{summary.pendingCount}</p></CardContent></Card>
+            <Card><CardContent className="p-3"><p className="text-[11px] text-muted-foreground flex items-center gap-1"><XCircle className="h-3 w-3 text-destructive" /> Failed</p><p className="text-lg font-bold text-destructive">{summary.failedCount}</p></CardContent></Card>
+            <Card><CardContent className="p-3"><p className="text-[11px] text-muted-foreground flex items-center gap-1"><RotateCcw className="h-3 w-3 text-purple-500" /> Refunded</p><p className="text-lg font-bold text-purple-600">{summary.refundedCount}</p></CardContent></Card>
+          </div>
+        </>
       )}
 
       {/* Search & Filters */}
@@ -260,11 +340,40 @@ export default function AdminTransactionsPage() {
                     </Badge>
                   </div>
                   <p className="text-xs font-medium truncate">
-                    {tx.buyerName} → {tx.shopName}
+                    Customer: {tx.buyerName} · Shop: {tx.shopName}
                   </p>
                   <p className="text-[10px] text-muted-foreground truncate">
                     {tx.itemSummary || "Order items"} · {formatTimeAgo(tx.createdAt)}
                   </p>
+                  {tx.status === "pending" && (
+                    <div className="rounded-md border border-orange-500/20 bg-orange-500/5 p-2 text-[10px]">
+                      <p className="font-semibold text-orange-700 dark:text-orange-400">
+                        Pending stage: {tx.pendingStage || "Awaiting update"}
+                      </p>
+                      <p className="mt-0.5">
+                        Responsible role: <span className="font-semibold">{partyLabel(tx.pendingParty)}</span>
+                      </p>
+                      <p className="mt-0.5">
+                        {partyNameLabel(tx.pendingParty)}: {tx.pendingPartyName || partyNameFallback(tx.pendingParty)}
+                      </p>
+                      <p className="mt-0.5 text-muted-foreground">
+                        Reason: {tx.pendingReason || "No further detail is recorded."}
+                      </p>
+                    </div>
+                  )}
+                  {tx.status === "failed" && (
+                    <div className="rounded-md border border-destructive/20 bg-destructive/5 p-2 text-[10px]">
+                      <p className="font-semibold text-destructive">
+                        Failure responsibility: {partyLabel(tx.failureParty)}
+                      </p>
+                      <p className="mt-0.5">
+                        {partyNameLabel(tx.failureParty)}: {tx.failurePartyName || partyNameFallback(tx.failureParty)}
+                      </p>
+                      <p className="mt-0.5 text-muted-foreground">
+                        Reason: {tx.failureReason || "No failure reason was recorded."}
+                      </p>
+                    </div>
+                  )}
                 </div>
                 <div className="sm:text-right shrink-0">
                   <p className="text-sm font-bold">K{tx.amount.toLocaleString()}</p>
@@ -306,12 +415,12 @@ export default function AdminTransactionsPage() {
 
             <div className="grid grid-cols-2 gap-2.5 text-xs">
               <div className="p-2.5 rounded-lg bg-muted/50">
-                <p className="text-[10px] text-muted-foreground">Buyer</p>
+                <p className="text-[10px] text-muted-foreground">Customer</p>
                 <p className="font-semibold">{selected.buyerName}</p>
                 <p className="text-[10px] text-muted-foreground truncate">{selected.buyerEmail}</p>
               </div>
               <div className="p-2.5 rounded-lg bg-muted/50">
-                <p className="text-[10px] text-muted-foreground">Seller / Shop</p>
+                <p className="text-[10px] text-muted-foreground">Shop</p>
                 <p className="font-semibold">{selected.shopName}</p>
                 <p className="text-[10px] text-muted-foreground">{selected.shopLocation || "No location"}</p>
               </div>
@@ -328,6 +437,42 @@ export default function AdminTransactionsPage() {
                 </p>
               </div>
             </div>
+
+            {selected.status === "pending" && (
+              <div className="rounded-lg border border-orange-500/20 bg-orange-500/5 p-3 text-xs">
+                <p className="font-semibold text-orange-700 dark:text-orange-400">Pending stage</p>
+                <p className="mt-1">{selected.pendingStage || "Payment confirmation pending"}</p>
+                <p className="mt-0.5 text-muted-foreground">
+                  Responsible role: <span className="font-semibold text-foreground">{partyLabel(selected.pendingParty)}</span>
+                </p>
+                <p className="mt-0.5 text-muted-foreground">
+                  {partyNameLabel(selected.pendingParty)}:{" "}
+                  <span className="font-semibold text-foreground">
+                    {selected.pendingPartyName || partyNameFallback(selected.pendingParty)}
+                  </span>
+                </p>
+                <p className="mt-0.5 text-muted-foreground">
+                  Reason: {selected.pendingReason || "No further detail is recorded."}
+                </p>
+              </div>
+            )}
+
+            {selected.status === "failed" && (
+              <div className="rounded-lg border border-destructive/20 bg-destructive/5 p-3 text-xs">
+                <p className="font-semibold text-destructive">
+                  Failure responsibility: {partyLabel(selected.failureParty)}
+                </p>
+                <p className="mt-1 text-muted-foreground">
+                  {partyNameLabel(selected.failureParty)}:{" "}
+                  <span className="font-semibold text-foreground">
+                    {selected.failurePartyName || partyNameFallback(selected.failureParty)}
+                  </span>
+                </p>
+                <p className="mt-1 text-muted-foreground">
+                  Reason: {selected.failureReason || "No failure reason was recorded."}
+                </p>
+              </div>
+            )}
 
             <div className="space-y-1.5">
               <p className="text-xs font-semibold">Line Items</p>

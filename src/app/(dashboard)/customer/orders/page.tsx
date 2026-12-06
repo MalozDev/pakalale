@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import Image from "next/image";
 import { useRouter } from "next/navigation";
 import toast from "react-hot-toast";
@@ -153,13 +153,13 @@ export default function CustomerOrdersPage() {
   const [dismissedReviews, setDismissedReviews] = useState<Record<string, boolean>>({});
   const [submittingReview, setSubmittingReview] = useState<string | null>(null);
 
-  const loadOrders = async () => {
+  const loadOrders = useCallback(async () => {
     setError("");
     const response = await fetch("/api/orders", { cache: "no-store" });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Could not load orders");
     setOrders(data.orders || []);
-  };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -179,6 +179,16 @@ export default function CustomerOrdersPage() {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    const handleOrderStatusChanged = () => {
+      void loadOrders().catch((cause: unknown) => {
+        setError(cause instanceof Error ? cause.message : "Could not refresh orders");
+      });
+    };
+    window.addEventListener("order-status-changed", handleOrderStatusChanged);
+    return () => window.removeEventListener("order-status-changed", handleOrderStatusChanged);
+  }, [loadOrders]);
 
   const filteredOrders = orders.filter((order) => {
     const status = normalizeOrderStatus(order.status);
@@ -250,13 +260,17 @@ export default function CustomerOrdersPage() {
     }
   };
 
-  const updateStatus = async (order: CustomerOrder, status: "completed" | "cancelled") => {
+  const updateStatus = async (
+    order: CustomerOrder,
+    status: "completed" | "cancelled",
+    cancellationReason?: string
+  ) => {
     setBusyOrder(order.id);
     try {
       const response = await fetch("/api/orders", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: order.id, status }),
+        body: JSON.stringify({ id: order.id, status, cancellationReason }),
       });
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Could not update this order");
@@ -570,7 +584,15 @@ export default function CustomerOrdersPage() {
                       variant="outline"
                       className="w-full"
                       disabled={busyOrder === order.id}
-                      onClick={() => updateStatus(order, "cancelled")}
+                      onClick={() => {
+                        const reason = window.prompt("Why are you cancelling this order?");
+                        if (reason === null) return;
+                        if (!reason.trim()) {
+                          toast.error("Enter a cancellation reason to continue.");
+                          return;
+                        }
+                        void updateStatus(order, "cancelled", reason.trim());
+                      }}
                     >
                       {isPickup ? "Cancel order" : "Cancel order · refund escrow"}
                     </Button>

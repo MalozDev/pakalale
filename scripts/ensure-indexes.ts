@@ -17,9 +17,15 @@ async function ensureIndexes() {
   console.log("Users collection indexes:");
   await db.collection("users").createIndex({ email: 1 }, { unique: true });
   console.log("  ✓ email (unique)");
+  await db.collection("users").createIndex({ activeSeconds: -1, createdAt: -1 });
+  console.log("  ✓ activeSeconds + createdAt");
 
   // ── Shops ──
   console.log("\nShops collection indexes:");
+  await db.collection("shops").createIndex({ status: 1, createdAt: -1 });
+  console.log("  ✓ status + createdAt");
+  await db.collection("shops").createIndex({ createdAt: -1 });
+  console.log("  ✓ createdAt");
   await db.collection("shops").createIndex({ ownerId: 1 });
   console.log("  ✓ ownerId");
   await db.collection("shops").createIndex({ locationId: 1, rating: -1 });

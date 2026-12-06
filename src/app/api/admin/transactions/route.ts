@@ -1,9 +1,15 @@
 import { NextRequest, NextResponse } from "next/server";
 import { connectToDatabase } from "@/lib/mongodb";
 import { logAdminAction, requireAdmin } from "@/lib/adminAuth";
-import { classifyOrderTransaction, getPlatformRates } from "@/lib/adminTransactions";
+import {
+  classifyOrderTransaction,
+  getPendingTransactionStage,
+  getPlatformRates,
+} from "@/lib/adminTransactions";
 import { csvNextResponse } from "@/lib/csvExport";
 import { refundOrderPayment, settleOrderPayment } from "@/lib/escrow";
+import { emitOrderStatusChanged } from "@/lib/orderRealtime";
+import { normalizeOrderStatus } from "@/lib/orderStatus";
 import Order from "@/models/Order";
 import Shop from "@/models/Shop";
 import User from "@/models/User";
@@ -39,7 +45,48 @@ export async function GET(request: NextRequest) {
       dateQuery.createdAt = createdAt;
     }
 
-    const orders = await Order.find(dateQuery).sort({ createdAt: -1 }).lean();
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const weekStart = new Date(todayStart);
+    weekStart.setDate(weekStart.getDate() - 6);
+    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    const periodStart = weekStart < monthStart ? weekStart : monthStart;
+
+    const [orders, periodTotals] = await Promise.all([
+      Order.find(dateQuery).sort({ createdAt: -1 }).lean(),
+      Order.aggregate([
+        { $match: { createdAt: { $gte: periodStart, $lte: now } } },
+        {
+          $group: {
+            _id: null,
+            todayCount: {
+              $sum: { $cond: [{ $gte: ["$createdAt", todayStart] }, 1, 0] },
+            },
+            todayAmount: {
+              $sum: {
+                $cond: [{ $gte: ["$createdAt", todayStart] }, { $ifNull: ["$total", 0] }, 0],
+              },
+            },
+            last7DaysCount: {
+              $sum: { $cond: [{ $gte: ["$createdAt", weekStart] }, 1, 0] },
+            },
+            last7DaysAmount: {
+              $sum: {
+                $cond: [{ $gte: ["$createdAt", weekStart] }, { $ifNull: ["$total", 0] }, 0],
+              },
+            },
+            thisMonthCount: {
+              $sum: { $cond: [{ $gte: ["$createdAt", monthStart] }, 1, 0] },
+            },
+            thisMonthAmount: {
+              $sum: {
+                $cond: [{ $gte: ["$createdAt", monthStart] }, { $ifNull: ["$total", 0] }, 0],
+              },
+            },
+          },
+        },
+      ]),
+    ]);
 
     const customerIds = [...new Set(orders.map((o) => o.customerId?.toString()).filter(Boolean))];
     const shopIds = [...new Set(orders.map((o) => o.shopId?.toString()).filter(Boolean))];
@@ -98,6 +145,38 @@ export async function GET(request: NextRequest) {
 
       const idStr = order._id.toString();
       const reference = order.escrow?.reference || `TXN-${idStr.slice(-8).toUpperCase()}`;
+      const pendingStage =
+        c.txStatus === "pending" ? getPendingTransactionStage(order) : null;
+      const pendingPartyName = pendingStage
+        ? pendingStage.party === "shop"
+          ? shop?.name || "Name unavailable"
+          : pendingStage.party === "customer"
+            ? customer
+              ? `${customer.firstName} ${customer.lastName}`.trim() || "Name unavailable"
+              : "Name unavailable"
+            : order.deliveryAgent?.name || "Name unavailable"
+        : undefined;
+      const failureParty =
+        c.txStatus !== "failed"
+          ? undefined
+          : order.cancellation?.side ||
+            (order.paymentStatus === "failed" ? "payment" : "unknown");
+      const failurePartyName =
+        failureParty === "shop"
+          ? shop?.name || "Name unavailable"
+          : failureParty === "customer"
+            ? customer
+              ? `${customer.firstName} ${customer.lastName}`.trim() || "Name unavailable"
+              : "Name unavailable"
+            : undefined;
+      const failureReason =
+        c.txStatus !== "failed"
+          ? undefined
+          : order.cancellation?.reason ||
+            (order.paymentStatus === "failed"
+              ? order.adminNotes ||
+                "Payment was marked failed, but no provider failure detail was recorded."
+              : "This order was cancelled before a reason was recorded.");
 
       return {
         id: idStr,
@@ -118,6 +197,13 @@ export async function GET(request: NextRequest) {
         shopPayout: c.shopPayout,
         paymentMethod: c.paymentMethod,
         status: c.txStatus,
+        pendingStage: pendingStage?.stage,
+        pendingParty: pendingStage?.party,
+        pendingPartyName,
+        pendingReason: pendingStage?.reason,
+        failureParty,
+        failurePartyName,
+        failureReason,
         orderStatus: order.status,
         escrowStatus: order.escrow?.status || "none",
         heldAt: order.escrow?.heldAt,
@@ -155,6 +241,11 @@ export async function GET(request: NextRequest) {
           "Commission (ZMW)",
           "Payment Method",
           "Tx Status",
+          "Pending Stage",
+          "Responsible Side",
+          "Pending Reason",
+          "Failure Side",
+          "Failure Reason",
           "Order Status",
           "Escrow Status",
           "Date",
@@ -170,6 +261,13 @@ export async function GET(request: NextRequest) {
           tx.commission,
           tx.paymentMethod,
           tx.status,
+          tx.pendingStage || "",
+          tx.pendingParty
+            ? `${tx.pendingParty}: ${tx.pendingPartyName || ""}`
+            : "",
+          tx.pendingReason || "",
+          tx.failureParty || "",
+          tx.failureReason || "",
           tx.orderStatus,
           tx.escrowStatus,
           new Date(tx.createdAt).toISOString(),
@@ -189,6 +287,20 @@ export async function GET(request: NextRequest) {
         pendingCount,
         failedCount,
         refundedCount,
+        periods: {
+          today: {
+            count: periodTotals[0]?.todayCount || 0,
+            amount: Math.round((periodTotals[0]?.todayAmount || 0) * 100) / 100,
+          },
+          last7Days: {
+            count: periodTotals[0]?.last7DaysCount || 0,
+            amount: Math.round((periodTotals[0]?.last7DaysAmount || 0) * 100) / 100,
+          },
+          thisMonth: {
+            count: periodTotals[0]?.thisMonthCount || 0,
+            amount: Math.round((periodTotals[0]?.thisMonthAmount || 0) * 100) / 100,
+          },
+        },
       },
       transactions: paged,
       total,
@@ -218,6 +330,7 @@ export async function PUT(request: NextRequest) {
     if (!order) {
       return NextResponse.json({ error: "Transaction not found" }, { status: 404 });
     }
+    const previousStatus = normalizeOrderStatus(order.status);
 
     if (action === "refund") {
       await refundOrderPayment(order._id);
@@ -247,6 +360,17 @@ export async function PUT(request: NextRequest) {
         details: { note, amount: order.total },
       });
 
+      const shop = await Shop.findById(order.shopId).select("ownerId").lean();
+      emitOrderStatusChanged({
+        orderId: order._id.toString(),
+        customerId: order.customerId.toString(),
+        shopOwnerId: shop?.ownerId?.toString(),
+        status: order.status,
+        previousStatus,
+        deliveryMethod: order.deliveryMethod,
+        actorId: auth.admin.id,
+      });
+
       return NextResponse.json({ success: true });
     }
 
@@ -264,6 +388,17 @@ export async function PUT(request: NextRequest) {
         targetId: order._id.toString(),
         targetLabel: order.escrow?.reference || order._id.toString(),
         details: { note, amount: order.total },
+      });
+
+      const shop = await Shop.findById(order.shopId).select("ownerId").lean();
+      emitOrderStatusChanged({
+        orderId: order._id.toString(),
+        customerId: order.customerId.toString(),
+        shopOwnerId: shop?.ownerId?.toString(),
+        status: order.status,
+        previousStatus,
+        deliveryMethod: order.deliveryMethod,
+        actorId: auth.admin.id,
       });
 
       return NextResponse.json({ success: true });

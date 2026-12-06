@@ -4,6 +4,7 @@ import { connectToDatabase } from "@/lib/mongodb";
 import { createNotification } from "@/lib/notifications";
 import { getSessionUser } from "@/lib/session";
 import { getDeliverySnapshot } from "@/lib/delivery";
+import { emitOrderStatusChanged } from "@/lib/orderRealtime";
 import { routeFor } from "@/lib/delivery/booking";
 import type { DeliverySnapshotInput } from "@/lib/delivery/types";
 import { normalizeOrderStatus } from "@/lib/orderStatus";
@@ -109,6 +110,14 @@ export async function GET(request: NextRequest) {
         .lean();
       if (delivered) {
         nextStatus = "delivered";
+        emitOrderStatusChanged({
+          orderId: order._id.toString(),
+          customerId: order.customerId.toString(),
+          shopOwnerId: shop?.ownerId?.toString(),
+          status: nextStatus,
+          previousStatus: status,
+          deliveryMethod: order.deliveryMethod,
+        });
         const orderRef = `#${order._id.toString().slice(-6).toUpperCase()}`;
         await Promise.all([
           createNotification({

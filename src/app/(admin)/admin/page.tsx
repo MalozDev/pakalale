@@ -2,6 +2,7 @@
 
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
+import Link from "next/link";
 import {
   Users,
   Store,
@@ -22,8 +23,18 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { TrendBarChart } from "@/components/admin/AdminCharts";
 import { formatTimeAgo } from "@/lib/formatTime";
+import { useOnlineStore } from "@/store/onlineStore";
+import { useAuthStore } from "@/store/authStore";
+import { hasAdminPermission } from "@/lib/adminPermissions";
 
 type Period = "daily" | "weekly" | "monthly" | "yearly";
+type OnlineRole = "shop_owner" | "customer" | "admin";
+
+interface OnlineUser {
+  id: string;
+  name: string;
+  role: OnlineRole;
+}
 
 interface AdminStats {
   totalUsers: number;
@@ -39,6 +50,11 @@ interface AdminStats {
   shopOwners: number;
   admins: number;
   totalTransactions: number;
+  transactionPeriods: {
+    today: { count: number; amount: number };
+    last7Days: { count: number; amount: number };
+    thisMonth: { count: number; amount: number };
+  };
   successfulTransactions: number;
   pendingTransactions: number;
   failedTransactions: number;
@@ -100,9 +116,54 @@ interface AdminStats {
 
 export default function AdminDashboard() {
   const router = useRouter();
+  const onlineUserIds = useOnlineStore((state) => state.onlineUserIds);
+  const onlineUserCount = onlineUserIds.size;
+  const adminUser = useAuthStore((state) => state.user);
+  const canReadUsers = hasAdminPermission(adminUser?.adminRole, "users:read");
+  const onlineUserIdsKey = [...onlineUserIds].sort().join(",");
+  const [onlineUserData, setOnlineUserData] = useState<{
+    idsKey: string;
+    users: OnlineUser[];
+  } | null>(null);
+  const [onlineUsersErrorKey, setOnlineUsersErrorKey] = useState<string | null>(null);
+  const onlineUsers = onlineUserData?.idsKey === onlineUserIdsKey ? onlineUserData.users : [];
+  const onlineUsersLoading =
+    canReadUsers &&
+    onlineUserCount > 0 &&
+    onlineUserData?.idsKey !== onlineUserIdsKey &&
+    onlineUsersErrorKey !== onlineUserIdsKey;
+  const onlineUsersError = !!onlineUserIdsKey && onlineUsersErrorKey === onlineUserIdsKey;
   const [period, setPeriod] = useState<Period>("monthly");
   const [stats, setStats] = useState<AdminStats | null>(null);
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    if (!canReadUsers || !onlineUserIdsKey) return;
+
+    let active = true;
+    fetch("/api/admin/online-users", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ userIds: onlineUserIdsKey.split(",") }),
+    })
+      .then((response) => {
+        if (!response.ok) throw new Error("Failed to fetch online users");
+        return response.json();
+      })
+      .then((data: { users: OnlineUser[] }) => {
+        if (active) {
+          setOnlineUserData({ idsKey: onlineUserIdsKey, users: data.users });
+          setOnlineUsersErrorKey(null);
+        }
+      })
+      .catch(() => {
+        if (active) setOnlineUsersErrorKey(onlineUserIdsKey);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [onlineUserIdsKey, canReadUsers]);
 
   useEffect(() => {
     let active = true;
@@ -139,12 +200,18 @@ export default function AdminDashboard() {
   }
 
   const statCards = [
-    { label: "Registered Users", value: stats.totalUsers.toLocaleString(), sub: `${stats.activeUsers} active · ${stats.suspendedUsers} suspended`, icon: Users, color: "text-blue-500", href: "/admin/users" },
-    { label: "Total Shops", value: stats.totalShops.toLocaleString(), sub: `${stats.verifiedShops} verified · ${stats.pendingShops} pending`, icon: Store, color: "text-emerald-500", href: "/admin/shops" },
-    { label: "Products Listed", value: stats.totalProducts.toLocaleString(), sub: "Active catalog items", icon: Package, color: "text-purple-500", href: "/admin/shops" },
+    { label: "Registered Users", value: stats.totalUsers.toLocaleString(), sub: `${stats.activeUsers} enabled (not suspended) · ${stats.suspendedUsers} suspended`, icon: Users, color: "text-blue-500", href: "/admin/users" },
+    { label: "Total Shops", value: stats.totalShops.toLocaleString(), sub: `${stats.verifiedShops} verified · ${stats.pendingShops} pending`, icon: Store, color: "text-emerald-500", href: "/admin/shops?status=all" },
+    { label: "Products Listed", value: stats.totalProducts.toLocaleString(), sub: "Active catalog items · view verified shops", icon: Package, color: "text-purple-500", href: "/admin/shops?status=verified" },
     { label: "Total Transactions", value: stats.totalTransactions.toLocaleString(), sub: `${stats.successfulTransactions} paid · ${stats.pendingTransactions} pending`, icon: Receipt, color: "text-amber-500", href: "/admin/transactions" },
     { label: "Platform Revenue", value: `K${stats.totalPlatformRevenue.toLocaleString()}`, sub: `GMV K${stats.totalGmv.toLocaleString()} (${Math.round(stats.commissionRate * 100)}%)`, icon: TrendingUp, color: "text-brand", href: "/admin/revenue" },
     { label: "Pending Verifications", value: stats.pendingShops.toLocaleString(), sub: `${stats.rejectedShops} rejected · ${stats.suspendedShops} suspended`, icon: Clock, color: "text-orange-500", href: "/admin/shops?status=pending" },
+  ];
+
+  const onlineUserGroups: Array<{ role: OnlineRole; label: string }> = [
+    { role: "shop_owner", label: "Shop Owners" },
+    { role: "customer", label: "Customers" },
+    { role: "admin", label: "Admins" },
   ];
 
   return (
@@ -179,24 +246,118 @@ export default function AdminDashboard() {
       </div>
 
       {/* KPI Grid */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-        {statCards.map((card) => (
-          <Card
-            key={card.label}
-            className="bg-card border-border cursor-pointer hover:border-primary/30 transition-colors"
-            onClick={() => router.push(card.href)}
-          >
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+        <button
+          type="button"
+          onClick={() => document.getElementById("currently-online")?.scrollIntoView({ behavior: "smooth" })}
+          className="rounded-xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          aria-label={`Jump to currently online users, ${onlineUserCount}`}
+        >
+          <Card title="Unique signed-in users with an active Socket.IO connection" className="h-full bg-card border-border transition-colors hover:border-primary/40">
             <CardContent className="p-4">
               <div className="flex items-center justify-between mb-1.5">
-                <span className="text-xs font-medium text-muted-foreground">{card.label}</span>
-                <card.icon className={`h-4 w-4 ${card.color}`} />
+                <span className="text-xs font-medium text-muted-foreground">Online Now</span>
+                <Users className="h-4 w-4 text-emerald-500" />
               </div>
-              <p className="text-2xl font-bold">{card.value}</p>
-              <p className="text-[11px] text-muted-foreground mt-1">{card.sub}</p>
+              <p className="text-2xl font-bold">{onlineUserCount.toLocaleString()}</p>
+              <p className="text-[11px] text-muted-foreground mt-1 flex items-center gap-1">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
+                Live connected users
+              </p>
+            </CardContent>
+          </Card>
+        </button>
+        {statCards.map((card) => (
+          <Link
+            key={card.label}
+            href={card.href}
+            className="rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <Card className="h-full bg-card border-border transition-colors hover:border-primary/30">
+              <CardContent className="p-4">
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-xs font-medium text-muted-foreground">{card.label}</span>
+                  <card.icon className={`h-4 w-4 ${card.color}`} />
+                </div>
+                <p className="text-2xl font-bold">{card.value}</p>
+                <p className="text-[11px] text-muted-foreground mt-1">{card.sub}</p>
+              </CardContent>
+            </Card>
+          </Link>
+        ))}
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        {[
+          { label: "Today", totals: stats.transactionPeriods.today },
+          { label: "Last 7 days", totals: stats.transactionPeriods.last7Days },
+          { label: "This month", totals: stats.transactionPeriods.thisMonth },
+        ].map(({ label, totals }) => (
+          <Card key={label} className="bg-card border-border">
+            <CardContent className="p-4">
+              <p className="text-xs font-medium text-muted-foreground">Transactions · {label}</p>
+              <p className="text-2xl font-bold mt-1">{totals.count.toLocaleString()}</p>
+              <p className="text-[11px] text-muted-foreground mt-1">
+                Gross order value (all statuses): K{totals.amount.toLocaleString()}
+              </p>
             </CardContent>
           </Card>
         ))}
       </div>
+
+      <Card id="currently-online" className="scroll-mt-20 bg-card border-border">
+        <CardContent className="p-4">
+          <div className="flex items-center justify-between mb-3">
+            <h2 className="text-sm font-semibold">Currently Online</h2>
+            <Badge variant="secondary">{onlineUserCount} online</Badge>
+          </div>
+          {!canReadUsers ? (
+            <p className="text-xs text-muted-foreground">
+              User details are only available to admins with user-reading access.
+            </p>
+          ) : onlineUsersError ? (
+            <p className="text-xs text-destructive">Failed to load online user details.</p>
+          ) : onlineUsersLoading ? (
+            <p className="text-xs text-muted-foreground">Loading online users...</p>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              {onlineUserGroups.map((group) => {
+                const users = onlineUsers
+                  .filter((onlineUser) => onlineUser.role === group.role)
+                  .sort((a, b) => a.name.localeCompare(b.name));
+
+                return (
+                  <section key={group.role} className="rounded-lg border border-border p-3">
+                    <Link
+                      href={`/admin/users?role=${group.role}`}
+                      className="mb-2 flex items-center justify-between rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                    >
+                      <h3 className="text-xs font-semibold">{group.label}</h3>
+                      <span className="text-[10px] text-muted-foreground">{users.length}</span>
+                    </Link>
+                    {users.length === 0 ? (
+                      <p className="text-[11px] text-muted-foreground">No one online</p>
+                    ) : (
+                      <ul className="space-y-1.5">
+                        {users.map((onlineUser) => (
+                          <li key={onlineUser.id} className="text-xs truncate">
+                            <Link
+                              href={`/admin/users?role=${onlineUser.role}&search=${encodeURIComponent(onlineUser.id)}`}
+                              className="hover:text-brand hover:underline"
+                            >
+                              {onlineUser.name || "Unnamed user"}
+                            </Link>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </section>
+                );
+              })}
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
       {/* Pending Verification Alert */}
       {stats.pendingShops > 0 && (
@@ -373,7 +534,8 @@ export default function AdminDashboard() {
                 stats.recentTransactions.map((tx) => (
                   <div key={tx.id} className="flex items-center justify-between gap-2 py-1.5 border-b border-border/50 last:border-0">
                     <div className="min-w-0">
-                      <p className="text-xs font-medium truncate">{tx.buyerName} → {tx.shopName}</p>
+                      <p className="text-xs font-medium truncate">Customer: {tx.buyerName}</p>
+                      <p className="text-[10px] text-muted-foreground truncate">Shop: {tx.shopName}</p>
                       <p className="text-[10px] text-muted-foreground">{tx.reference} · {formatTimeAgo(tx.createdAt)}</p>
                     </div>
                     <div className="text-right shrink-0">

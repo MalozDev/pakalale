@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { Suspense, useState, useEffect, useCallback } from "react";
+import { useSearchParams } from "next/navigation";
 import toast from "react-hot-toast";
 import {
   Users,
@@ -44,6 +45,7 @@ interface UserData {
   location: string;
   phone: string;
   lastActiveAt?: string;
+  activeSeconds: number;
   shopName?: string;
   shopStatus?: string;
   createdAt: string;
@@ -62,13 +64,32 @@ interface Summary {
   totalUsers: number;
   activeUsers: number;
   suspendedUsers: number;
+  newUsersToday: number;
   newUsers7d: number;
+  newUsersMonth: number;
   customers: number;
   shopOwners: number;
   admins: number;
 }
 
+type RegistrationPeriod = "all" | "today" | "7d" | "month";
+
 export default function AdminUsersPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex items-center justify-center py-12">
+          <Loader2 className="h-6 w-6 animate-spin text-brand" />
+        </div>
+      }
+    >
+      <AdminUsersContent />
+    </Suspense>
+  );
+}
+
+function AdminUsersContent() {
+  const searchParams = useSearchParams();
   const { user } = useAuthStore();
   const isSuperAdmin = (user?.adminRole || "super_admin") === "super_admin";
   const canWrite = hasAdminPermission(user?.adminRole, "users:write");
@@ -76,11 +97,26 @@ export default function AdminUsersPage() {
   const [users, setUsers] = useState<UserData[]>([]);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [loading, setLoading] = useState(true);
-  const [roleFilter, setRoleFilter] = useState<string>("all");
-  const [statusFilter, setStatusFilter] = useState<string>("all");
-  const [searchQuery, setSearchQuery] = useState("");
+  const initialRole = searchParams.get("role");
+  const initialStatus = searchParams.get("status");
+  const initialRegistered = searchParams.get("registered");
+  const [roleFilter, setRoleFilter] = useState<string>(
+    initialRole === "customer" || initialRole === "shop_owner" || initialRole === "admin"
+      ? initialRole
+      : "all"
+  );
+  const [statusFilter, setStatusFilter] = useState<string>(
+    initialStatus === "active" || initialStatus === "suspended" ? initialStatus : "all"
+  );
+  const [searchQuery, setSearchQuery] = useState(searchParams.get("search") || "");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
+  const [registeredPeriod, setRegisteredPeriod] = useState<RegistrationPeriod>(
+    initialRegistered === "today" || initialRegistered === "7d" || initialRegistered === "month"
+      ? initialRegistered
+      : "all"
+  );
+  const [sortBy, setSortBy] = useState<"active" | "newest" | "oldest">("active");
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
   const [total, setTotal] = useState(0);
@@ -110,8 +146,10 @@ export default function AdminUsersPage() {
     if (searchQuery) params.set("search", searchQuery);
     if (dateFrom) params.set("dateFrom", dateFrom);
     if (dateTo) params.set("dateTo", dateTo);
+    if (registeredPeriod !== "all") params.set("registered", registeredPeriod);
+    params.set("sortBy", sortBy);
     return params;
-  }, [page, roleFilter, statusFilter, searchQuery, dateFrom, dateTo]);
+  }, [page, roleFilter, statusFilter, searchQuery, dateFrom, dateTo, registeredPeriod, sortBy]);
 
   useEffect(() => {
     let active = true;
@@ -169,6 +207,7 @@ export default function AdminUsersPage() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to update user");
       toast.success("Account updated");
+      window.dispatchEvent(new Event("admin-alerts-refresh"));
       setSelectedUser(null);
       setReloadTick((t) => t + 1);
     } catch (err) {
@@ -206,10 +245,32 @@ export default function AdminUsersPage() {
     window.open(`/api/admin/users?${params.toString()}`, "_blank");
   };
 
+  const applyMetricFilter = (filter: {
+    role?: string;
+    status?: string;
+    registered?: RegistrationPeriod;
+  }) => {
+    setRoleFilter(filter.role || "all");
+    setStatusFilter(filter.status || "all");
+    setRegisteredPeriod(filter.registered || "all");
+    setSearchQuery("");
+    setDateFrom("");
+    setDateTo("");
+    setPage(1);
+    document.getElementById("users-results")?.scrollIntoView({ behavior: "smooth" });
+  };
+
   const roleConfig: Record<string, { label: string; color: string; icon: React.ElementType }> = {
     admin: { label: "Admin", color: "text-red-500 bg-red-500/10", icon: Shield },
     shop_owner: { label: "Shop Owner", color: "text-brand bg-primary/10", icon: Store },
     customer: { label: "Customer", color: "text-blue-500 bg-blue-500/10", icon: UserCheck },
+  };
+
+  const formatActiveTime = (seconds: number) => {
+    const minutes = Math.floor(Math.max(0, seconds) / 60);
+    if (minutes === 0) return "under 1m";
+    if (minutes < 60) return `${minutes}m`;
+    return `${(minutes / 60).toFixed(1)}h`;
   };
 
   return (
@@ -222,6 +283,9 @@ export default function AdminUsersPage() {
           </h1>
           <p className="text-xs text-muted-foreground">
             Manage buyers, sellers, verification standings, and administrator permissions ({total} shown)
+          </p>
+          <p className="mt-1 text-[10px] text-muted-foreground">
+            Enabled means not suspended; online presence is a live Socket.IO connection. Registration periods use UTC (7 days is rolling); active-time ranking tracks visible signed-in sessions from rollout onward.
           </p>
         </div>
         <div className="flex flex-wrap gap-2">
@@ -240,20 +304,39 @@ export default function AdminUsersPage() {
 
       {/* Summary KPIs */}
       {summary && (
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-2.5">
-          <Card><CardContent className="p-3"><p className="text-[10px] text-muted-foreground">Total Users</p><p className="text-lg font-bold">{summary.totalUsers}</p></CardContent></Card>
-          <Card><CardContent className="p-3"><p className="text-[10px] text-muted-foreground">Active</p><p className="text-lg font-bold text-emerald-600">{summary.activeUsers}</p></CardContent></Card>
-          <Card><CardContent className="p-3"><p className="text-[10px] text-muted-foreground">Suspended</p><p className="text-lg font-bold text-destructive">{summary.suspendedUsers}</p></CardContent></Card>
-          <Card><CardContent className="p-3"><p className="text-[10px] text-muted-foreground">New (7d)</p><p className="text-lg font-bold text-brand">{summary.newUsers7d}</p></CardContent></Card>
-          <Card><CardContent className="p-3"><p className="text-[10px] text-muted-foreground">Buyers</p><p className="text-lg font-bold">{summary.customers}</p></CardContent></Card>
-          <Card><CardContent className="p-3"><p className="text-[10px] text-muted-foreground">Sellers</p><p className="text-lg font-bold">{summary.shopOwners}</p></CardContent></Card>
-          <Card><CardContent className="p-3"><p className="text-[10px] text-muted-foreground">Admins</p><p className="text-lg font-bold text-red-500">{summary.admins}</p></CardContent></Card>
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+          {[
+            { label: "Total Users", value: summary.totalUsers, filter: {} },
+            { label: "Enabled (not suspended)", value: summary.activeUsers, filter: { status: "active" } },
+            { label: "Suspended", value: summary.suspendedUsers, filter: { status: "suspended" } },
+            { label: "New Today (UTC)", value: summary.newUsersToday, filter: { registered: "today" as const } },
+            { label: "New (last 7 days)", value: summary.newUsers7d, filter: { registered: "7d" as const } },
+            { label: "New This Month (UTC)", value: summary.newUsersMonth, filter: { registered: "month" as const } },
+            { label: "Buyers", value: summary.customers, filter: { role: "customer" } },
+            { label: "Sellers", value: summary.shopOwners, filter: { role: "shop_owner" } },
+            { label: "Admins", value: summary.admins, filter: { role: "admin" } },
+          ].map((metric) => (
+            <button
+              key={metric.label}
+              type="button"
+              onClick={() => applyMetricFilter(metric.filter)}
+              className="rounded-xl text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              aria-label={`Filter users: ${metric.label}, ${metric.value}`}
+            >
+              <Card className="h-full transition-colors hover:border-primary/40">
+                <CardContent className="p-3">
+                  <p className="text-[10px] text-muted-foreground">{metric.label}</p>
+                  <p className="text-lg font-bold">{metric.value.toLocaleString()}</p>
+                </CardContent>
+              </Card>
+            </button>
+          ))}
         </div>
       )}
 
       {/* Search & Filters */}
       <Card>
-        <CardContent className="p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
+        <CardContent className="p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5">
           <div className="relative lg:col-span-2">
             <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
             <Input
@@ -269,28 +352,44 @@ export default function AdminUsersPage() {
             className="h-9 rounded-md border border-input bg-background px-3 text-xs"
           >
             <option value="all">All Statuses</option>
-            <option value="active">Active</option>
+            <option value="active">Enabled (not suspended)</option>
             <option value="suspended">Suspended</option>
           </select>
           <Input
             type="date"
             value={dateFrom}
-            onChange={(e) => { setDateFrom(e.target.value); setPage(1); }}
+            onChange={(e) => { setDateFrom(e.target.value); setRegisteredPeriod("all"); setPage(1); }}
             className="text-xs"
             aria-label="Registered after"
           />
           <Input
             type="date"
             value={dateTo}
-            onChange={(e) => { setDateTo(e.target.value); setPage(1); }}
+            onChange={(e) => { setDateTo(e.target.value); setRegisteredPeriod("all"); setPage(1); }}
             className="text-xs"
             aria-label="Registered before"
           />
+          <select
+            value={sortBy}
+            onChange={(e) => {
+              const value = e.target.value;
+              if (value === "active" || value === "newest" || value === "oldest") {
+                setSortBy(value);
+                setPage(1);
+              }
+            }}
+            className="h-9 rounded-md border border-input bg-background px-3 text-xs"
+            aria-label="Sort users"
+          >
+            <option value="active">Most active</option>
+            <option value="newest">Newest first</option>
+            <option value="oldest">Oldest first</option>
+          </select>
         </CardContent>
       </Card>
 
       {/* Role Tabs */}
-      <div className="flex gap-1.5 overflow-x-auto pb-1">
+      <div id="users-results" className="flex scroll-mt-20 gap-1.5 overflow-x-auto pb-1">
         {(["all", "customer", "shop_owner", "admin"] as const).map((role) => {
           const cfg = role !== "all" ? roleConfig[role] : null;
           const Icon = cfg?.icon || Users;
@@ -326,6 +425,7 @@ export default function AdminUsersPage() {
           {users.map((u) => {
             const cfg = roleConfig[u.role] || roleConfig.customer;
             const Icon = cfg.icon;
+            const isShopOwner = u.role === "shop_owner" && Boolean(u.shopName);
             return (
               <Card
                 key={u.id}
@@ -343,7 +443,7 @@ export default function AdminUsersPage() {
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center gap-1.5 mb-0.5 flex-wrap">
                         <h3 className="font-semibold text-sm truncate">
-                          {u.firstName} {u.lastName}
+                          {isShopOwner ? u.shopName : `${u.firstName} ${u.lastName}`}
                         </h3>
                         <Badge variant="secondary" className={`text-[9px] shrink-0 ${cfg.color}`}>
                           <Icon className="h-2.5 w-2.5 mr-0.5" />
@@ -361,15 +461,20 @@ export default function AdminUsersPage() {
                         )}
                       </div>
                       <p className="text-[11px] text-muted-foreground truncate">
+                        {isShopOwner ? `Owner: ${u.firstName} ${u.lastName} · ` : ""}
                         {u.email} {u.phone ? `· ${u.phone}` : ""} · ID: {u.id.slice(-8)}
                       </p>
                       <div className="flex items-center gap-2 text-[10px] text-muted-foreground mt-0.5">
                         {u.location && <span>{u.location}</span>}
                         {u.shopName && (
                           <span>
-                            · Verification: {u.shopName} ({u.shopStatus || "pending"})
+                            · Verification: {u.shopStatus || "pending"}
                           </span>
                         )}
+                        <span className="inline-flex items-center gap-0.5">
+                          <Activity className="h-3 w-3" />
+                          {formatActiveTime(u.activeSeconds)} tracked
+                        </span>
                         <span>· Joined {formatTimeAgo(u.createdAt)}</span>
                       </div>
                     </div>
@@ -412,7 +517,16 @@ export default function AdminUsersPage() {
                   </AvatarFallback>
                 </Avatar>
                 <div>
-                  <h2 className="font-bold">{selectedUser.firstName} {selectedUser.lastName}</h2>
+                  <h2 className="font-bold">
+                    {selectedUser.role === "shop_owner" && selectedUser.shopName
+                      ? selectedUser.shopName
+                      : `${selectedUser.firstName} ${selectedUser.lastName}`}
+                  </h2>
+                  {selectedUser.role === "shop_owner" && selectedUser.shopName && (
+                    <p className="text-xs text-muted-foreground">
+                      Owner: {selectedUser.firstName} {selectedUser.lastName}
+                    </p>
+                  )}
                   <p className="text-xs text-muted-foreground">{selectedUser.email}</p>
                   <p className="text-[10px] text-muted-foreground font-mono">ID: {selectedUser.id}</p>
                   <div className="flex flex-wrap items-center gap-1 mt-1">
@@ -442,7 +556,7 @@ export default function AdminUsersPage() {
               </button>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
               <div className="p-2 bg-muted/50 rounded-lg">
                 <p className="text-[10px] text-muted-foreground">Location</p>
                 <p className="font-medium truncate">{selectedUser.location || "Not set"}</p>
@@ -450,6 +564,10 @@ export default function AdminUsersPage() {
               <div className="p-2 bg-muted/50 rounded-lg">
                 <p className="text-[10px] text-muted-foreground">Phone</p>
                 <p className="font-medium truncate">{selectedUser.phone || "Not set"}</p>
+              </div>
+              <div className="p-2 bg-muted/50 rounded-lg">
+                <p className="text-[10px] text-muted-foreground">Tracked Active Time</p>
+                <p className="font-medium">{formatActiveTime(selectedUser.activeSeconds)}</p>
               </div>
               <div className="p-2 bg-muted/50 rounded-lg">
                 <p className="text-[10px] text-muted-foreground">Last Active</p>

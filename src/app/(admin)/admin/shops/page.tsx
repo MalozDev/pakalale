@@ -152,6 +152,7 @@ function AdminShopsContent() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || "Failed to update shop");
       toast.success("Shop verification status updated");
+      window.dispatchEvent(new Event("admin-alerts-refresh"));
       setSelectedShop(null);
       setActionNote("");
       setReloadTick((t) => t + 1);

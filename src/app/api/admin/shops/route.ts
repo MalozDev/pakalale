@@ -33,15 +33,6 @@ export async function GET(request: NextRequest) {
     const page = Math.max(1, parseInt(searchParams.get("page") || "1", 10));
     const limit = Math.min(100, Math.max(1, parseInt(searchParams.get("limit") || "20", 10)));
 
-    const [totalAll, verifiedCount, pendingCount, rejectedCount, suspendedCount] =
-      await Promise.all([
-        Shop.countDocuments(),
-        Shop.countDocuments({ status: "verified" }),
-        Shop.countDocuments({ status: "pending" }),
-        Shop.countDocuments({ status: "rejected" }),
-        Shop.countDocuments({ status: "suspended" }),
-      ]);
-
     const query: Record<string, unknown> = {};
     if (status && status !== "all") query.status = status;
 
@@ -67,31 +58,49 @@ export async function GET(request: NextRequest) {
       ];
     }
 
-    const total = await Shop.countDocuments(query);
     const shopsQuery = Shop.find(query).sort({ createdAt: -1 });
     if (format !== "csv") {
       shopsQuery.skip((page - 1) * limit).limit(limit);
     }
-    const shops = await shopsQuery.lean();
+    shopsQuery.select(
+      "name description ownerId locationId physicalAddress businessRegistrationNumber status contact coverImage profileImage specialties rating totalReviews totalSales totalRevenue verificationDocuments verificationNotes infoRequestMessage infoRequestedAt rejectedReason suspendedReason suspendedAt verifiedAt verificationHistory createdAt updatedAt"
+    );
+
+    const [statusCounts, total, shops] = await Promise.all([
+      Shop.aggregate([{ $group: { _id: "$status", count: { $sum: 1 } } }]),
+      Shop.countDocuments(query),
+      shopsQuery.lean(),
+    ]);
+
+    const statusCountMap = new Map(
+      statusCounts.map((entry) => [String(entry._id), entry.count])
+    );
+    const totalAll = statusCounts.reduce((sum, entry) => sum + entry.count, 0);
+    const verifiedCount = statusCountMap.get("verified") || 0;
+    const pendingCount = statusCountMap.get("pending") || 0;
+    const rejectedCount = statusCountMap.get("rejected") || 0;
+    const suspendedCount = statusCountMap.get("suspended") || 0;
 
     // Batch fetch owners
     const ownerIds = [...new Set(shops.map((s) => toStr(s.ownerId)).filter(Boolean))];
-    const owners = ownerIds.length > 0
-      ? await User.find({ _id: { $in: ownerIds } })
-          .select("firstName lastName email avatar phone")
-          .lean()
-      : [];
+    const shopIds = shops.map((s) => s._id);
+    const [owners, productCounts] = await Promise.all([
+      ownerIds.length > 0
+        ? User.find({ _id: { $in: ownerIds } })
+            .select("firstName lastName email avatar phone")
+            .lean()
+        : Promise.resolve([]),
+      shopIds.length > 0
+        ? Product.aggregate([
+            { $match: { shopId: { $in: shopIds } } },
+            { $group: { _id: "$shopId", count: { $sum: 1 } } },
+          ])
+        : Promise.resolve([]),
+    ]);
     const ownerMap = new Map<string, Record<string, unknown>>();
     owners.forEach((o) => ownerMap.set(toStr(o._id), o as unknown as Record<string, unknown>));
 
     // Batch count products
-    const shopIds = shops.map((s) => s._id);
-    const productCounts = shopIds.length > 0
-      ? await Product.aggregate([
-          { $match: { shopId: { $in: shopIds } } },
-          { $group: { _id: "$shopId", count: { $sum: 1 } } },
-        ])
-      : [];
     const countMap = new Map<string, number>();
     productCounts.forEach((pc) => countMap.set(toStr(pc._id), pc.count));
 

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import mongoose from "mongoose";
 import { connectToDatabase } from "@/lib/mongodb";
 import { createNotification } from "@/lib/notifications";
+import { emitOrderStatusChanged } from "@/lib/orderRealtime";
 import { getSessionUser } from "@/lib/session";
 import { bookingUpdateFields, bookOrderCourier } from "@/lib/delivery/booking";
 import { normalizeOrderStatus } from "@/lib/orderStatus";
@@ -82,6 +83,18 @@ export async function POST(request: NextRequest) {
       },
       { new: true }
     ).lean();
+
+    if (updated) {
+      emitOrderStatusChanged({
+        orderId: updated._id.toString(),
+        customerId: order.customerId.toString(),
+        shopOwnerId: shop.ownerId.toString(),
+        status: normalizeOrderStatus(updated.status),
+        previousStatus: normalizeOrderStatus(order.status),
+        deliveryMethod: updated.deliveryMethod,
+        actorId: session.id,
+      });
+    }
 
     const orderRef = `#${order._id.toString().slice(-6).toUpperCase()}`;
     await createNotification({

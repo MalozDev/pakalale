@@ -85,6 +85,7 @@ export async function GET(request: NextRequest) {
             defaultAddress: u.defaultAddress,
             bio: u.bio,
             lastActiveAt: u.lastActiveAt,
+            activeSeconds: u.activeSeconds || 0,
             createdAt: u.createdAt,
           },
           shops: shops.map((s) => ({
@@ -135,22 +136,31 @@ export async function GET(request: NextRequest) {
     const search = (searchParams.get("search") || "").trim();
     const dateFrom = searchParams.get("dateFrom");
     const dateTo = searchParams.get("dateTo");
+    const registered = searchParams.get("registered");
     const format = searchParams.get("format");
+    const sortBy = searchParams.get("sortBy") || "active";
     const page = Math.max(1, parseInt(searchParams.get("page") || "1", 10));
     const limit = Math.min(100, Math.max(1, parseInt(searchParams.get("limit") || "20", 10)));
 
-    const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
+    const now = new Date();
+    const todayStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+    const sevenDaysAgo = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+    const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
     const [
       totalAll,
       suspendedCount,
+      newUsersToday,
       newUsers7d,
+      newUsersMonth,
       customersCount,
       shopOwnersCount,
       adminsCount,
     ] = await Promise.all([
       User.countDocuments(),
       User.countDocuments({ status: "suspended" }),
+      User.countDocuments({ createdAt: { $gte: todayStart } }),
       User.countDocuments({ createdAt: { $gte: sevenDaysAgo } }),
+      User.countDocuments({ createdAt: { $gte: monthStart } }),
       User.countDocuments({ role: "customer" }),
       User.countDocuments({ role: "shop_owner" }),
       User.countDocuments({ role: "admin" }),
@@ -163,15 +173,30 @@ export async function GET(request: NextRequest) {
     } else if (status === "active") {
       query.status = { $ne: "suspended" };
     }
+    const createdAtFilters: Array<{ createdAt: Record<string, Date> }> = [];
     if (dateFrom || dateTo) {
       const createdAt: Record<string, Date> = {};
       if (dateFrom) createdAt.$gte = new Date(dateFrom);
       if (dateTo) {
         const end = new Date(dateTo);
-        end.setHours(23, 59, 59, 999);
+        end.setUTCHours(23, 59, 59, 999);
         createdAt.$lte = end;
       }
-      query.createdAt = createdAt;
+      createdAtFilters.push({ createdAt });
+    }
+    if (registered === "today") {
+      const tomorrowStart = new Date(todayStart);
+      tomorrowStart.setUTCDate(tomorrowStart.getUTCDate() + 1);
+      createdAtFilters.push({ createdAt: { $gte: todayStart, $lt: tomorrowStart } });
+    } else if (registered === "7d") {
+      createdAtFilters.push({ createdAt: { $gte: sevenDaysAgo, $lte: now } });
+    } else if (registered === "month") {
+      createdAtFilters.push({ createdAt: { $gte: monthStart, $lte: now } });
+    }
+    if (createdAtFilters.length === 1) {
+      query.createdAt = createdAtFilters[0].createdAt;
+    } else if (createdAtFilters.length > 1) {
+      query.$and = createdAtFilters;
     }
     if (search) {
       const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -188,10 +213,16 @@ export async function GET(request: NextRequest) {
     }
 
     const total = await User.countDocuments(query);
+    const sortOrder: Record<string, 1 | -1> =
+      sortBy === "newest"
+        ? { createdAt: -1 }
+        : sortBy === "oldest"
+          ? { createdAt: 1 }
+          : { activeSeconds: -1, createdAt: -1 };
     const usersQuery = User.find(query)
-      .sort({ createdAt: -1 })
+      .sort(sortOrder)
       .select(
-        "firstName lastName email role adminRole status suspendedReason avatar isVerified location phone lastActiveAt createdAt"
+        "firstName lastName email role adminRole status suspendedReason avatar isVerified location phone lastActiveAt activeSeconds createdAt"
       );
     if (format !== "csv") {
       usersQuery.skip((page - 1) * limit).limit(limit);
@@ -223,6 +254,7 @@ export async function GET(request: NextRequest) {
       location: u.location || "",
       phone: u.phone || "",
       lastActiveAt: u.lastActiveAt,
+      activeSeconds: u.activeSeconds || 0,
       shopName: shopMap.get(toStr(u._id))?.name,
       shopStatus: shopMap.get(toStr(u._id))?.status,
       createdAt: u.createdAt,
@@ -243,6 +275,7 @@ export async function GET(request: NextRequest) {
           "Location",
           "Shop",
           "Joined",
+          "Tracked Active Seconds",
         ],
         mapped.map((u) => [
           u.id,
@@ -256,6 +289,7 @@ export async function GET(request: NextRequest) {
           u.location,
           u.shopName || "",
           new Date(u.createdAt).toISOString(),
+          u.activeSeconds,
         ])
       );
     }
@@ -266,6 +300,8 @@ export async function GET(request: NextRequest) {
         activeUsers: totalAll - suspendedCount,
         suspendedUsers: suspendedCount,
         newUsers7d,
+        newUsersToday,
+        newUsersMonth,
         customers: customersCount,
         shopOwners: shopOwnersCount,
         admins: adminsCount,

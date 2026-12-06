@@ -164,6 +164,38 @@ export async function GET(request: NextRequest) {
       return { order, c };
     });
 
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const weekStart = new Date(todayStart);
+    weekStart.setDate(weekStart.getDate() - 6);
+    const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    const transactionPeriods = {
+      today: { count: 0, amount: 0 },
+      last7Days: { count: 0, amount: 0 },
+      thisMonth: { count: 0, amount: 0 },
+    };
+
+    for (const { order, c } of classifiedOrders) {
+      const createdAt = new Date(order.createdAt);
+      if (createdAt > now) continue;
+      if (createdAt >= todayStart) {
+        transactionPeriods.today.count += 1;
+        transactionPeriods.today.amount += c.totalAmount;
+      }
+      if (createdAt >= weekStart) {
+        transactionPeriods.last7Days.count += 1;
+        transactionPeriods.last7Days.amount += c.totalAmount;
+      }
+      if (createdAt >= monthStart) {
+        transactionPeriods.thisMonth.count += 1;
+        transactionPeriods.thisMonth.amount += c.totalAmount;
+      }
+    }
+
+    for (const periodTotals of Object.values(transactionPeriods)) {
+      periodTotals.amount = Math.round(periodTotals.amount * 100) / 100;
+    }
+
     // Hydrate recent transactions with buyer & shop names
     const recentSlice = classifiedOrders.slice(0, 6);
     const buyerIds = [...new Set(recentSlice.map((x) => x.order.customerId?.toString()).filter(Boolean))];
@@ -235,6 +267,7 @@ export async function GET(request: NextRequest) {
       shopOwners: roleMap.shop_owner || 0,
       admins: roleMap.admin || 0,
       totalTransactions: allOrders.length,
+      transactionPeriods,
       successfulTransactions,
       pendingTransactions,
       failedTransactions,

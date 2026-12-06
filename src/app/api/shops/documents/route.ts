@@ -47,33 +47,194 @@ function sniffContentType(buf: Buffer, headerType: string | null, url: string): 
   return "application/octet-stream";
 }
 
-async function fetchDocumentWithCloudinaryFallback(docUrl: string): Promise<Response> {
-  const res = await fetch(docUrl);
+function parseCloudinaryAssetUrl(docUrl: string): {
+  resourceType: "image" | "raw" | "video";
+  deliveryType: "upload" | "authenticated" | "private";
+  publicIdWithExt: string;
+} | null {
+  try {
+    const parsed = new URL(docUrl);
+    if (!parsed.hostname.includes("cloudinary.com")) return null;
+    const match = parsed.pathname.match(/\/(image|raw|video)\/(upload|authenticated|private)\/(.+)$/);
+    if (!match) return null;
+
+    const resourceType = match[1] as "image" | "raw" | "video";
+    const deliveryType = match[2] as "upload" | "authenticated" | "private";
+    let rest = decodeURIComponent(match[3]);
+
+    // Strip any transformation segments before the version segment (e.g. q_auto,f_auto/v1234/...).
+    const versionIdx = rest.search(/(?:^|\/)v\d+\//);
+    if (versionIdx !== -1) {
+      rest = rest.slice(versionIdx).replace(/^\/?v\d+\//, "");
+    }
+
+    return { resourceType, deliveryType, publicIdWithExt: rest };
+  } catch {
+    return null;
+  }
+}
+
+function documentFetchOptions(range: string | null, ifRange: string | null): RequestInit {
+  const headers = new Headers();
+  if (range) headers.set("Range", range);
+  if (ifRange) headers.set("If-Range", ifRange);
+  return { headers };
+}
+
+async function fetchDocumentWithCloudinaryFallback(
+  docUrl: string,
+  range: string | null,
+  ifRange: string | null
+): Promise<Response> {
+  const options = documentFetchOptions(range, ifRange);
+  const res = await fetch(docUrl, options);
   if (res.ok) return res;
 
-  // If Cloudinary restricted direct raw/PDF delivery, try generating a signed private download URL.
-  if (docUrl.includes("res.cloudinary.com")) {
-    const match = docUrl.match(/\/(image|raw|video)\/upload\/(?:v\d+\/)?(.+)$/);
-    if (match) {
-      const resourceType = match[1] as "image" | "raw" | "video";
-      const publicIdWithExt = decodeURIComponent(match[2].split("?")[0]);
-      const extMatch = publicIdWithExt.match(/\.([a-zA-Z0-9]+)$/);
-      const format = extMatch ? extMatch[1] : "";
-      const publicId = resourceType === "raw" ? publicIdWithExt : publicIdWithExt.replace(/\.[^.]+$/, "");
-      try {
-        const signedUrl = cloudinary.utils.private_download_url(publicId, format, {
+  // Cloudinary blocks direct CDN PDF/raw delivery (401 deny/ACL failure) unless
+  // fetched via a signed private_download_url against api.cloudinary.com.
+  const parsed = parseCloudinaryAssetUrl(docUrl);
+  if (!parsed) return res;
+
+  const { resourceType, deliveryType, publicIdWithExt } = parsed;
+  const extMatch = publicIdWithExt.match(/\.([a-zA-Z0-9]+)$/);
+  const ext = extMatch ? extMatch[1] : "";
+  const strippedId = publicIdWithExt.replace(/\.[^.]+$/, "");
+  const expiresAt = Math.floor(Date.now() / 1000) + 120;
+
+  const candidates: Array<{ publicId: string; format: string }> =
+    resourceType === "raw"
+      ? [
+          // Raw Cloudinary assets store the extension inside public_id and expect empty format.
+          { publicId: publicIdWithExt, format: "" },
+          ...(ext ? [{ publicId: strippedId, format: ext }] : []),
+        ]
+      : [
+          { publicId: strippedId, format: ext },
+          ...(ext ? [{ publicId: publicIdWithExt, format: "" }] : []),
+        ];
+
+  for (const candidate of candidates) {
+    try {
+      const signedUrl = cloudinary.utils.private_download_url(
+        candidate.publicId,
+        candidate.format,
+        {
           resource_type: resourceType,
-          expires_at: Math.floor(Date.now() / 1000) + 120,
-        });
-        const signedRes = await fetch(signedUrl);
+          type: deliveryType,
+          expires_at: expiresAt,
+        }
+      );
+      const signedRes = await fetch(signedUrl, options);
+      if (signedRes.ok) return signedRes;
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  // Last resort for extensionless image/raw assets: inspect exact public_id & format via Admin API.
+  if (!ext) {
+    try {
+      const info = await cloudinary.api.resource(publicIdWithExt, {
+        resource_type: resourceType,
+        type: deliveryType,
+      });
+      if (info?.public_id) {
+        const signedUrl = cloudinary.utils.private_download_url(
+          info.public_id,
+          resourceType === "raw" ? "" : info.format || "",
+          {
+            resource_type: resourceType,
+            type: deliveryType,
+            expires_at: expiresAt,
+          }
+        );
+        const signedRes = await fetch(signedUrl, options);
         if (signedRes.ok) return signedRes;
-      } catch {
-        // Ignore fallback error and return original upstream response
       }
+    } catch {
+      // Fall through to original error response
     }
   }
 
   return res;
+}
+
+async function createStreamedDocumentResponse(
+  upstream: Response,
+  docUrl: string,
+  download: boolean,
+  range: string | null
+): Promise<NextResponse> {
+  const reader = upstream.body?.getReader();
+  let firstChunk: Uint8Array | undefined;
+  let done = true;
+
+  if (reader) {
+    const first = await reader.read();
+    firstChunk = first.value;
+    done = first.done;
+  }
+
+  const rangeStartsAtBeginning = !range || /^bytes=0-/.test(range);
+  const prefix = rangeStartsAtBeginning && firstChunk ? Buffer.from(firstChunk) : Buffer.alloc(0);
+  const contentType = sniffContentType(
+    prefix,
+    upstream.headers.get("content-type"),
+    docUrl
+  );
+  const extension =
+    contentType === "application/pdf"
+      ? "pdf"
+      : contentType.startsWith("image/")
+      ? contentType.split("/")[1].replace("jpeg", "jpg")
+      : "bin";
+  let firstChunkPending = Boolean(firstChunk);
+  const body = reader
+    ? new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (firstChunkPending) {
+            firstChunkPending = false;
+            if (firstChunk) controller.enqueue(firstChunk);
+            return;
+          }
+          if (done) {
+            controller.close();
+            return;
+          }
+
+          try {
+            const next = await reader.read();
+            if (next.done) {
+              done = true;
+              controller.close();
+            } else {
+              controller.enqueue(next.value);
+            }
+          } catch (error) {
+            controller.error(error);
+          }
+        },
+        cancel(reason) {
+          return reader.cancel(reason);
+        },
+      })
+    : null;
+  const headers = new Headers({
+    "Content-Type": contentType,
+    "Content-Disposition": `${download ? "attachment" : "inline"}; filename="verification-document.${extension}"`,
+    "Cache-Control": "private, max-age=300",
+  });
+
+  for (const header of ["content-range", "accept-ranges", "etag", "last-modified"]) {
+    const value = upstream.headers.get(header);
+    if (value) headers.set(header, value);
+  }
+  if (!upstream.headers.get("content-encoding")) {
+    const contentLength = upstream.headers.get("content-length");
+    if (contentLength) headers.set("content-length", contentLength);
+  }
+
+  return new NextResponse(body, { status: upstream.status, headers });
 }
 
 /**
@@ -115,7 +276,9 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: "Document not found on shop" }, { status: 404 });
     }
 
-    const upstream = await fetchDocumentWithCloudinaryFallback(docUrl);
+    const range = request.headers.get("range");
+    const ifRange = request.headers.get("if-range");
+    const upstream = await fetchDocumentWithCloudinaryFallback(docUrl, range, ifRange);
     if (!upstream.ok) {
       return NextResponse.json(
         { error: `Could not retrieve document (${upstream.status})` },
@@ -123,25 +286,7 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const arrayBuffer = await upstream.arrayBuffer();
-    const buf = Buffer.from(arrayBuffer);
-    const contentType = sniffContentType(buf, upstream.headers.get("content-type"), docUrl);
-    const ext =
-      contentType === "application/pdf"
-        ? "pdf"
-        : contentType.startsWith("image/")
-        ? contentType.split("/")[1].replace("jpeg", "jpg")
-        : "bin";
-    const filename = `verification-document.${ext}`;
-
-    return new NextResponse(buf, {
-      status: 200,
-      headers: {
-        "Content-Type": contentType,
-        "Content-Disposition": `${download ? "attachment" : "inline"}; filename="${filename}"`,
-        "Cache-Control": "private, max-age=300",
-      },
-    });
+    return createStreamedDocumentResponse(upstream, docUrl, download, range);
   } catch (error) {
     console.error("Shop document proxy error:", error);
     return NextResponse.json({ error: "Failed to load document" }, { status: 500 });

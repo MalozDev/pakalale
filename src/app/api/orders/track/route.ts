@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { connectToDatabase } from "@/lib/mongodb";
 import { createNotification } from "@/lib/notifications";
+import { emitOrderStatusChanged } from "@/lib/orderRealtime";
 import { normalizeOrderStatus } from "@/lib/orderStatus";
 import Order from "@/models/Order";
 import Shop from "@/models/Shop";
@@ -28,7 +29,7 @@ async function findByToken(token: string) {
   if (!token || token.length < 16) return null;
   await connectToDatabase();
   return await Order.findOne({ "deliveryAgent.trackingToken": token })
-    .select("shopId status deliveryMethod deliveryAddress customerPhone deliveryAgent delivery notes items")
+    .select("shopId customerId status deliveryMethod deliveryAddress customerPhone deliveryAgent delivery notes items")
     .lean();
 }
 
@@ -95,6 +96,14 @@ export async function PUT(request: NextRequest) {
       }
 
       const shop = await Shop.findById(order.shopId).select("name ownerId").lean();
+      emitOrderStatusChanged({
+        orderId: order._id.toString(),
+        customerId: updated.customerId.toString(),
+        shopOwnerId: shop?.ownerId?.toString(),
+        status: "delivered",
+        previousStatus: status,
+        deliveryMethod: order.deliveryMethod,
+      });
       const orderRef = `#${order._id.toString().slice(-6).toUpperCase()}`;
       await Promise.all([
         createNotification({

@@ -2,6 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { io, Socket } from "socket.io-client";
+import toast from "react-hot-toast";
 import { useNotificationStore } from "@/store/notificationStore";
 import { useOnlineStore } from "@/store/onlineStore";
 import { useTypingStore } from "@/store/typingStore";
@@ -102,24 +103,43 @@ export function useGlobalSocket(userId?: string) {
       }
     });
 
-    // ── Heartbeat: update lastActiveAt every 60s ──
-    const heartbeatInterval = setInterval(() => {
-      fetch("/api/user/heartbeat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userId }),
-      }).catch(() => {});
-    }, 60_000);
+    socket.on(
+      "order_status_changed",
+      (data: {
+        orderId: string;
+        status: string;
+        previousStatus?: string;
+        title: string;
+        message: string;
+        actorId?: string;
+      }) => {
+        window.dispatchEvent(new CustomEvent("order-status-changed", { detail: data }));
+        if (data.actorId !== userId) {
+          const toastOptions = {
+            id: `order-status-${data.orderId}-${data.status}`,
+            duration: 6000,
+          };
+          if (data.status === "cancelled") {
+            toast.error(data.message, toastOptions);
+          } else {
+            toast.success(data.message, toastOptions);
+          }
+        }
+      }
+    );
 
-    // Also send heartbeat immediately on connect
-    fetch("/api/user/heartbeat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ userId }),
-    }).catch(() => {});
+    // Count visible signed-in time; the server caps gaps to avoid counting idle tabs.
+    const sendHeartbeat = () => {
+      if (document.visibilityState !== "visible") return;
+      fetch("/api/user/heartbeat", { method: "POST" }).catch(() => {});
+    };
+    const heartbeatInterval = setInterval(sendHeartbeat, 60_000);
+    document.addEventListener("visibilitychange", sendHeartbeat);
+    sendHeartbeat();
 
     return () => {
       clearInterval(heartbeatInterval);
+      document.removeEventListener("visibilitychange", sendHeartbeat);
       socket.disconnect();
       socketRef.current = null;
     };

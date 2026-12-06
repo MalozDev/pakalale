@@ -125,5 +125,8 @@ const ShopSchema = new Schema<IShop>(
   { timestamps: true }
 );
 
+ShopSchema.index({ status: 1, createdAt: -1 });
+ShopSchema.index({ createdAt: -1 });
+
 const Shop: Model<IShop> = mongoose.models.Shop || mongoose.model<IShop>("Shop", ShopSchema);
 export default Shop;

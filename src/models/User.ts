@@ -32,6 +32,7 @@ export interface IUser extends Document {
   locationCoordinates?: { lat: number; lng: number };
   interestedCategories?: string[];
   lastActiveAt?: Date;
+  activeSeconds?: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -68,9 +69,12 @@ const UserSchema = new Schema<IUser>(
     },
     interestedCategories: [{ type: String }],
     lastActiveAt: { type: Date },
+    activeSeconds: { type: Number, min: 0, default: 0 },
   },
   { timestamps: true }
 );
+
+UserSchema.index({ activeSeconds: -1, createdAt: -1 });
 
 const User: Model<IUser> = mongoose.models.User || mongoose.model<IUser>("User", UserSchema);
 export default User;
