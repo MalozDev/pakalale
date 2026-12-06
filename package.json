@@ -4,7 +4,8 @@
   "private": true,
   "scripts": {
     "dev": "tsx server.ts",
-    "build": "next build",
+    "build": "prisma generate && next build",
+    "typecheck": "prisma generate && tsc --noEmit",
     "start": "tsx server.ts",
     "start:next": "next start -p ${PORT:-3000}",
     "db:validate": "prisma validate",
