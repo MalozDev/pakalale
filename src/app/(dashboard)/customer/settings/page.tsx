@@ -23,7 +23,7 @@ export default function SettingsPage() {
   const [saved, setSaved] = useState(false);
   const navVisible = useNavScrollVisibility();
   const [avatarPreview, setAvatarPreview] = useState<string | null>(user?.avatar || null);
-  const { upload: uploadAvatar, uploading: avatarUploading, progress: avatarProgress } = useUpload({ folder: "pakalale/avatars", type: "image" });
+  const { upload: uploadAvatar, uploading: avatarUploading, progress: avatarProgress, error: avatarUploadError } = useUpload({ folder: "pakalale/avatars", type: "image" });
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [profileData, setProfileData] = useState({
     firstName: user?.firstName || "",
@@ -47,6 +47,7 @@ export default function SettingsPage() {
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = "";
     if (!file) return;
 
     // Validate file type
@@ -152,7 +153,7 @@ export default function SettingsPage() {
                   <div className="flex-1">
                     <h3 className="font-semibold">{profileData.firstName} {profileData.lastName}</h3>
                     <p className="text-xs text-muted-foreground">Click photo to change</p>
-                    <UploadProgressBar uploading={avatarUploading} progress={avatarProgress} className="mt-2" />
+                    <UploadProgressBar uploading={avatarUploading} progress={avatarProgress} error={avatarUploadError} className="mt-2" />
                   </div>
                   <input
                     ref={fileInputRef}
@@ -248,10 +249,10 @@ export default function SettingsPage() {
                 <Button
                   className="mt-4 bg-primary text-primary-foreground hover:bg-primary/90"
                   onClick={handleSave}
-                  disabled={saving}
+                  disabled={saving || avatarUploading}
                 >
-                  {saving ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : saved ? <Check className="h-4 w-4 mr-2" /> : null}
-                  {saving ? "Saving..." : saved ? "Saved!" : "Save Changes"}
+                  {saving || avatarUploading ? <Loader2 className="h-4 w-4 animate-spin mr-2" /> : saved ? <Check className="h-4 w-4 mr-2" /> : null}
+                  {avatarUploading ? "Uploading image..." : saving ? "Saving..." : saved ? "Saved!" : "Save Changes"}
                 </Button>
               </CardContent>
             </Card>

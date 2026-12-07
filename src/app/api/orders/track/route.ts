@@ -3,6 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { createNotification } from "@/lib/notifications";
 import { normalizeOrderStatus } from "@/lib/orderStatus";
 import { DELIVERY_INTEGRATION_ENABLED } from "@/lib/delivery/config";
+import { emitCourierLocationUpdated, emitOrderStatusChanged } from "@/lib/orderRealtime";
 
 /**
  * The delivery agent has no account in Pakalale, so the shop shares a tracking
@@ -113,6 +114,15 @@ export async function PUT(request: NextRequest) {
         return NextResponse.json({ error: "This order was already updated" }, { status: 409 });
       }
 
+      emitOrderStatusChanged({
+        orderId: order.id,
+        customerId: order.customerId,
+        shopOwnerId: order.shop.ownerId,
+        status: "delivered",
+        previousStatus: "delivery_in_progress",
+        deliveryMethod: order.deliveryMethod.toLowerCase(),
+      });
+
 const orderRef = `#${order.id.slice(-6).toUpperCase()}`;
       await Promise.all([
         createNotification({
@@ -147,12 +157,22 @@ const orderRef = `#${order.id.slice(-6).toUpperCase()}`;
       return NextResponse.json({ error: "This delivery is not active" }, { status: 409 });
     }
 
+    const locationUpdatedAt = new Date();
     await prisma.$transaction(async (tx) => {
       await tx.order.update({
         where: { id: order.id },
-        data: { deliveryAgentLat: body.lat, deliveryAgentLng: body.lng, deliveryAgentLocationUpdatedAt: new Date() },
+        data: { deliveryAgentLat: body.lat, deliveryAgentLng: body.lng, deliveryAgentLocationUpdatedAt: locationUpdatedAt },
       });
       if (order.delivery) await tx.orderDelivery.update({ where: { orderId: order.id }, data: { lastSyncedAt: new Date() } });
+    });
+
+    emitCourierLocationUpdated({
+      orderId: order.id,
+      customerId: order.customerId,
+      shopOwnerId: order.shop.ownerId,
+      lat: body.lat,
+      lng: body.lng,
+      updatedAt: locationUpdatedAt.toISOString(),
     });
 
     return NextResponse.json({ ok: true });

@@ -21,6 +21,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { useAuthStore } from "@/store/authStore";
 import { hasAdminPermission } from "@/lib/adminPermissions";
 import { formatTimeAgo } from "@/lib/formatTime";
+import OrderLifecycle from "@/components/orders/OrderLifecycle";
 
 interface TransactionRow {
   id: string;
@@ -346,7 +347,8 @@ export default function AdminTransactionsPage() {
                     {tx.itemSummary || "Order items"} · {formatTimeAgo(tx.createdAt)}
                   </p>
                   {tx.status === "pending" && (
-                    <div className="rounded-md border border-orange-500/20 bg-orange-500/5 p-2 text-[10px]">
+                    <div className="rounded-md border border-orange-500/20 bg-orange-500/5 p-2 text-[10px] space-y-1">
+                      <OrderLifecycle status={tx.orderStatus} deliveryMethod={tx.deliveryMethod} className="scale-90 origin-left" />
                       <p className="font-semibold text-orange-700 dark:text-orange-400">
                         Pending stage: {tx.pendingStage || "Awaiting update"}
                       </p>
@@ -439,8 +441,9 @@ export default function AdminTransactionsPage() {
             </div>
 
             {selected.status === "pending" && (
-              <div className="rounded-lg border border-orange-500/20 bg-orange-500/5 p-3 text-xs">
+              <div className="rounded-lg border border-orange-500/20 bg-orange-500/5 p-3 text-xs space-y-2">
                 <p className="font-semibold text-orange-700 dark:text-orange-400">Pending stage</p>
+                <OrderLifecycle status={selected.orderStatus} deliveryMethod={selected.deliveryMethod} />
                 <p className="mt-1">{selected.pendingStage || "Payment confirmation pending"}</p>
                 <p className="mt-0.5 text-muted-foreground">
                   Responsible role: <span className="font-semibold text-foreground">{partyLabel(selected.pendingParty)}</span>

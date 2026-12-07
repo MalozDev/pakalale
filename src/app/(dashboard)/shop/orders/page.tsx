@@ -10,6 +10,7 @@ import {
   Loader2,
   MessageSquare,
   Package,
+  Phone,
   RefreshCw,
   Store,
   Truck,
@@ -420,7 +421,7 @@ export default function ShopOrdersPage() {
                         compact
                       />
                     )}
-                    <span className={`rounded-full px-3 py-1.5 text-xs font-semibold ${orderStatusPillClass(order.status)}`}>{orderStatusLabel(order.status, order.deliveryMethod)}</span>
+                    <span className={`rounded-full px-3 py-1.5 text-xs font-semibold ${orderStatusPillClass(order.status)}`}>{orderStatusLabel(order.status, order.deliveryMethod, order.delivery?.stage)}</span>
                   </div>
                 </header>
 
@@ -430,9 +431,20 @@ export default function ShopOrdersPage() {
 
                     <div className="flex items-center justify-between gap-3">
                       <div className="flex items-center gap-2"><Store className="h-4 w-4 text-brand" /><div><p className="text-xs text-muted-foreground">Customer</p><p className="text-sm font-semibold">{customer.name}</p></div></div>
-                      <Button type="button" size="sm" variant="outline" disabled={busyOrder === order.id} onClick={() => messageCustomer(order)}>
-                        {busyOrder === order.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <MessageSquare className="mr-1.5 h-4 w-4" />} Message
-                      </Button>
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <Button type="button" size="sm" variant="outline" disabled={busyOrder === order.id} onClick={() => messageCustomer(order)}>
+                          {busyOrder === order.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <MessageSquare className="mr-1.5 h-4 w-4" />} Message
+                        </Button>
+                        {order.customerPhone ? (
+                          <a href={`tel:${order.customerPhone}`} className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md border border-input bg-background px-3 text-xs font-medium hover:bg-accent hover:text-accent-foreground">
+                            <Phone className="h-4 w-4" /> Call
+                          </a>
+                        ) : (
+                          <Button type="button" size="sm" variant="outline" disabled>
+                            <Phone className="mr-1.5 h-4 w-4" /> Call
+                          </Button>
+                        )}
+                      </div>
                     </div>
                     {order.customerPhone && <p className="text-xs text-muted-foreground">Phone: {order.customerPhone}</p>}
                     <ul className="divide-y divide-border border-y border-border">

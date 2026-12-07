@@ -173,7 +173,9 @@ export async function PUT(request: NextRequest) {
       const content = typeof comment?.content === "string" ? comment.content.trim() : "";
       if (!content) return NextResponse.json({ error: "Comment is required" }, { status: 400 });
       if (content.length > 1000) return NextResponse.json({ error: "Comments can be up to 1000 characters" }, { status: 400 });
-      const parentId = typeof comment.parentId === "string" ? comment.parentId : undefined;
+      const parentId = typeof comment.parentId === "string" && comment.parentId.trim()
+        ? comment.parentId.trim()
+        : undefined;
       const parent = parentId ? await prisma.feedComment.findFirst({ where: { id: parentId, postId: id } }) : null;
       if (parentId && !parent) return NextResponse.json({ error: "Comment not found" }, { status: 404 });
       const actor = await actorInfo(session.id);

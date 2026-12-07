@@ -294,6 +294,23 @@ export async function PUT(request: NextRequest) {
     const requestedLocation = body.locationId === undefined ? undefined : await resolveLocation(body.locationId);
     if (body.locationId && !requestedLocation) return NextResponse.json({ error: "Select a valid shop location" }, { status: 400 });
     const updateData: Prisma.ShopUncheckedUpdateInput = {};
+    if (body.coordinates !== undefined) {
+      const coordinates = body.coordinates;
+      if (
+        !coordinates ||
+        typeof coordinates !== "object" ||
+        typeof coordinates.lat !== "number" ||
+        !Number.isFinite(coordinates.lat) ||
+        Math.abs(coordinates.lat) > 90 ||
+        typeof coordinates.lng !== "number" ||
+        !Number.isFinite(coordinates.lng) ||
+        Math.abs(coordinates.lng) > 180
+      ) {
+        return NextResponse.json({ error: "Capture a valid shop location using GPS" }, { status: 400 });
+      }
+      updateData.latitude = coordinates.lat;
+      updateData.longitude = coordinates.lng;
+    }
     const stringFields = ["name", "description", "physicalAddress", "businessRegistrationNumber", "contactPhone", "contactEmail", "contactWhatsapp", "coverImageUrl", "profileImageUrl", "verificationNotes", "infoRequestMessage", "rejectedReason", "suspendedReason"] as const;
     for (const field of stringFields) {
       const alias = field === "coverImageUrl" ? "coverImage" : field === "profileImageUrl" ? "profileImage" : field;

@@ -128,6 +128,21 @@ export function useGlobalSocket(userId?: string) {
       }
     );
 
+    socket.on("delivery_stage_changed", (data: { orderId: string; title: string; message: string }) => {
+      window.dispatchEvent(new CustomEvent("order-status-changed", { detail: data }));
+      toast.success(data.message, {
+        id: `order-stage-${data.orderId}-arrived`,
+        duration: 6000,
+      });
+    });
+
+    socket.on(
+      "courier_location_updated",
+      (data: { orderId: string; location: { lat: number; lng: number; updatedAt: string } }) => {
+        window.dispatchEvent(new CustomEvent("courier-location-updated", { detail: data }));
+      }
+    );
+
     socket.on("pickup_location_updated", (data: { orderId: string; updatedAt: string; sharing: boolean }) => {
       window.dispatchEvent(new CustomEvent("pickup-location-updated", { detail: data }));
     });

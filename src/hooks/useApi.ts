@@ -263,11 +263,14 @@ export function useShops(params?: { locationId?: string; ownerId?: string; searc
 
 export function useShop(id: string | null) {
   const [ownerViewKey] = useState(() => Math.random().toString(36).slice(2));
-  // Keep owner-only verification fields separate from public shop cache entries.
-  return useFetch<{ shop: ShopData }>(
-    id ? `/api/shops?id=${id}&ownerView=${ownerViewKey}` : null,
+  const url = id ? `/api/shops?id=${id}&ownerView=${ownerViewKey}` : null;
+
+  const { data, loading, error, refetch } = useFetch<{ shop: ShopData }>(
+    url,
     [id, ownerViewKey]
   );
+
+  return { data, loading, error, refetch };
 }
 
 export interface ShopVisitorData {
@@ -277,7 +280,12 @@ export interface ShopVisitorData {
 }
 
 export function useShopVisitors(ownerId: string | null) {
-  return useFetch<{ views: ShopVisitorData[] }>(ownerId ? "/api/shops/views" : null, [ownerId]);
+  // Use a stable URL so the SWR cache can actually hit; the timestamp-based
+  // cache-busting previously called Date.now() on every render, producing a
+  // new URL each render and triggering an infinite fetch loop that froze the app.
+  const url = ownerId ? "/api/shops/views" : null;
+
+  return useFetch<{ views: ShopVisitorData[] }>(url, [ownerId]);
 }
 
 export interface ShopData {
@@ -286,6 +294,7 @@ export interface ShopData {
   description: string;
   ownerId: string | { id: string; firstName: string; lastName: string; email: string; avatar?: string };
   locationId?: string;
+  coordinates?: { lat: number; lng: number };
   status: "pending" | "verified" | "rejected";
   contact: { phone: string; email: string; whatsapp?: string };
   hours: Record<string, { open: string; close: string; closed: boolean }>;

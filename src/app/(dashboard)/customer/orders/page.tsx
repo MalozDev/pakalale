@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import Image from "next/image";
 import { useRouter } from "next/navigation";
 import toast from "react-hot-toast";
-import { CheckCircle2, Loader2, MessageSquare, Package, Star, Store, Truck, Wallet } from "lucide-react";
+import { CheckCircle2, Loader2, MessageSquare, Package, Phone, Star, Store, Truck, Wallet } from "lucide-react";
 import Header from "@/components/Header";
 import DeliveryTracker from "@/components/orders/DeliveryTracker";
 import OrderLifecycle from "@/components/orders/OrderLifecycle";
@@ -68,6 +68,7 @@ interface CustomerOrder {
         profileImage?: string;
         locationId?: string;
         coordinates?: { lat?: number; lng?: number };
+        contact?: { phone?: string };
       };
   deliveryAgent?: {
     name?: string;
@@ -111,7 +112,7 @@ const deliveryLabel: Record<string, string> = {
 
 function shopFields(shop: CustomerOrder["shopId"]) {
   return typeof shop === "string"
-    ? { id: shop, name: "Shop", ownerId: "", profileImage: "", locationId: "", coordinates: undefined }
+    ? { id: shop, name: "Shop", ownerId: "", profileImage: "", locationId: "", coordinates: undefined, phone: "" }
     : {
         id: shop.id || "",
         name: shop.name || "Shop",
@@ -119,6 +120,7 @@ function shopFields(shop: CustomerOrder["shopId"]) {
         profileImage: shop.profileImage || "",
         locationId: shop.locationId || "",
         coordinates: shop.coordinates,
+        phone: shop.contact?.phone || "",
       };
 }
 
@@ -451,7 +453,7 @@ export default function CustomerOrdersPage() {
                       />
                     )}
                     <span className={`inline-flex items-center rounded-full px-3 py-1.5 text-xs font-semibold ${orderStatusPillClass(order.status)}`}>
-                      {orderStatusLabel(order.status, order.deliveryMethod)}
+                      {orderStatusLabel(order.status, order.deliveryMethod, order.delivery?.stage)}
                     </span>
                   </div>
                 </div>
@@ -479,20 +481,31 @@ export default function CustomerOrdersPage() {
                         <p className="truncate text-sm font-semibold">{shop.name}</p>
                       </div>
                     </div>
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={!shop.ownerId || busyOrder === order.id}
-                      onClick={() => messageShop(order)}
-                    >
-                      {busyOrder === order.id ? (
-                        <Loader2 className="h-4 w-4 animate-spin" />
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        disabled={!shop.ownerId || busyOrder === order.id}
+                        onClick={() => messageShop(order)}
+                      >
+                        {busyOrder === order.id ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <MessageSquare className="mr-1.5 h-4 w-4" />
+                        )}
+                        Message
+                      </Button>
+                      {shop.phone ? (
+                        <a href={`tel:${shop.phone}`} className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md border border-input bg-background px-3 text-xs font-medium hover:bg-accent hover:text-accent-foreground">
+                          <Phone className="h-4 w-4" /> Call
+                        </a>
                       ) : (
-                        <MessageSquare className="mr-1.5 h-4 w-4" />
+                        <Button type="button" size="sm" variant="outline" disabled>
+                          <Phone className="mr-1.5 h-4 w-4" /> Call
+                        </Button>
                       )}
-                      Message shop
-                    </Button>
+                    </div>
                   </div>
 
                   <ul className="divide-y divide-border border-y border-border">

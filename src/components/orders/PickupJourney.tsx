@@ -1,5 +1,6 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Clock3,
@@ -8,10 +9,14 @@ import {
   MapPin,
   Navigation,
   Radio,
-  Store,
 } from "lucide-react";
 import toast from "react-hot-toast";
 import { Button } from "@/components/ui/button";
+
+const PickupMap = dynamic(() => import("./PickupMap"), {
+  ssr: false,
+  loading: () => <div className="h-64 w-full animate-pulse bg-muted" aria-label="Loading pickup map" />,
+});
 
 interface PickupJourneyProps {
   orderId: string;
@@ -181,11 +186,19 @@ export default function PickupJourney({
     : null;
   const locationIsFresh = locationAgeSeconds !== null && locationAgeSeconds < 60;
   const canShowDistance = Boolean(customerLocation && typeof customerDistanceKm === "number");
-  const etaLabel = customerEtaMinutes
-    ? `~${customerEtaMinutes} min`
-    : customerSpeedKmh === 0
-      ? "Stopped"
-      : "Calculating";
+  const shopPoint = hasShopCoordinates(shop)
+    ? { lat: shop.coordinates!.lat!, lng: shop.coordinates!.lng! }
+    : undefined;
+  const canShowMap = Boolean(shopPoint || customerLocation);
+  const etaLabel = customerEtaMinutes === 0
+    ? "Arrived"
+    : customerEtaMinutes
+      ? `~${customerEtaMinutes} min`
+      : customerSpeedKmh === null || customerSpeedKmh === undefined
+        ? "Calculating"
+        : customerSpeedKmh < 0.5
+          ? "Stopped"
+          : "Not moving toward shop";
   const speedLabel = customerSpeedKmh === null || customerSpeedKmh === undefined
     ? "Calculating"
     : customerSpeedKmh < 0.5
@@ -222,68 +235,57 @@ export default function PickupJourney({
         )}
       </div>
 
-      <div className="p-4">
-        {canShowDistance ? (
-          <>
-            <div className="grid grid-cols-[auto_1fr_auto] items-center gap-3">
-              <div className="flex w-16 flex-col items-center gap-1.5 text-center">
-                <span className="flex h-11 w-11 items-center justify-center rounded-full border border-brand/20 bg-background text-brand shadow-sm">
-                  <Store className="h-5 w-5" />
-                </span>
-                <span className="line-clamp-1 w-full text-[10px] font-medium text-muted-foreground">
-                  {role === "customer" ? shop.name : "Your shop"}
-                </span>
-              </div>
-              <div className="relative flex h-11 items-center justify-center">
-                <span className="absolute inset-x-0 top-1/2 border-t-2 border-dashed border-brand/30" />
-                <span className="relative rounded-full border border-brand/15 bg-background px-3 py-1 text-lg font-bold tabular-nums text-brand shadow-sm" aria-live="polite">
-                  {formatDistance(customerDistanceKm!)}
-                </span>
-              </div>
-              <div className="flex w-16 flex-col items-center gap-1.5 text-center">
-                <span className="flex h-11 w-11 items-center justify-center rounded-full border border-emerald-500/20 bg-emerald-500/10 text-emerald-700 shadow-sm dark:text-emerald-400">
-                  <MapPin className="h-5 w-5" />
-                </span>
-                <span className="text-[10px] font-medium text-muted-foreground">
-                  {role === "customer" ? "You" : "Customer"}
-                </span>
-              </div>
+      <div className="p-0">
+        {canShowMap ? (
+          <div className="relative">
+            <PickupMap
+              shopName={shop.name}
+              customerLabel={role === "customer" ? "You" : "Customer"}
+              shop={shopPoint}
+              customer={customerLocation}
+            />
+            <div className="absolute bottom-3 left-3 z-[1000] flex flex-wrap gap-1.5">
+              {shopPoint && <span className="rounded-full border border-white/80 bg-white/95 px-2.5 py-1 text-[10px] font-semibold text-[#002583] shadow">Shop · fixed pin</span>}
+              {customerLocation && <span className="rounded-full border border-white/80 bg-white/95 px-2.5 py-1 text-[10px] font-semibold text-emerald-700 shadow">Customer · live</span>}
             </div>
-            <div className="mt-4 grid grid-cols-2 gap-2">
-              <div className="rounded-xl border border-border/70 bg-background/80 px-3 py-2 text-center">
-                <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Estimated arrival</p>
-                <p className="mt-0.5 text-sm font-bold tabular-nums text-foreground" aria-live="polite">{etaLabel}</p>
-              </div>
-              <div className="rounded-xl border border-border/70 bg-background/80 px-3 py-2 text-center">
-                <p className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">Current pace</p>
-                <p className="mt-0.5 text-sm font-bold tabular-nums text-foreground" aria-live="polite">{speedLabel}</p>
-              </div>
-            </div>
-            <p className="mt-3 text-center text-[10px] leading-relaxed text-muted-foreground">
-              Distance is straight-line. Pace is calculated from recent GPS updates; arrival time is a rough estimate,
-              not road-routing guidance.
-            </p>
-            <p className="mt-1 text-center text-[10px] text-muted-foreground">
-              {locationIsFresh
-                ? "Location is updating live while sharing is active."
-                : `Last location shared ${formatAge(locationAgeSeconds ?? 0)}.`}
-            </p>
-          </>
+          </div>
         ) : (
-          <div className="rounded-xl border border-dashed border-border bg-background/70 px-4 py-5 text-center">
-            <MapPin className="mx-auto h-6 w-6 text-muted-foreground" />
-            <p className="mt-2 text-xs font-semibold">
-              {customerLocation ? "Shop location pin unavailable" : "Waiting for customer location"}
-            </p>
-            <p className="mx-auto mt-1 max-w-sm text-[11px] leading-relaxed text-muted-foreground">
-              {customerLocation
-                ? "The latest customer location is shared, but this shop has no map coordinates to calculate the distance."
-                : role === "customer"
-                  ? "Share your location when you are ready. The shop will see your approximate distance in real time."
-                  : "The customer can choose to share their location from their order. Their position is only visible to this shop and them."}
-            </p>
+          <div className="flex h-48 items-center justify-center bg-muted/30 px-6 text-center">
+            <div>
+              <MapPin className="mx-auto h-6 w-6 text-muted-foreground" />
+              <p className="mt-2 text-xs font-semibold">Map appears when the customer shares location</p>
+              <p className="mt-1 text-[11px] text-muted-foreground">The shop marker uses its saved, fixed address.</p>
+            </div>
           </div>
         )}
+
+        {canShowDistance && (
+          <div className="grid grid-cols-2 divide-x divide-y divide-border border-y border-border sm:grid-cols-4 sm:divide-y-0">
+            <div className="p-3 text-center">
+              <p className="text-[10px] font-medium uppercase text-muted-foreground">Distance apart</p>
+              <p className="mt-1 text-sm font-bold tabular-nums" aria-live="polite">{formatDistance(customerDistanceKm!)}</p>
+            </div>
+            <div className="p-3 text-center">
+              <p className="text-[10px] font-medium uppercase text-muted-foreground">Customer pace</p>
+              <p className="mt-1 text-sm font-bold tabular-nums" aria-live="polite">{speedLabel}</p>
+            </div>
+            <div className="p-3 text-center">
+              <p className="text-[10px] font-medium uppercase text-muted-foreground">Shop location</p>
+              <p className="mt-1 text-sm font-bold">Fixed pin</p>
+            </div>
+            <div className="p-3 text-center">
+              <p className="text-[10px] font-medium uppercase text-muted-foreground">Arrival estimate</p>
+              <p className="mt-1 text-sm font-bold tabular-nums" aria-live="polite">{etaLabel}</p>
+            </div>
+          </div>
+        )}
+        <p className="px-4 pt-3 text-center text-[10px] leading-relaxed text-muted-foreground">
+          {locationIsFresh
+            ? "Customer location is updating live. Distance is straight-line; arrival is a rough estimate from recent movement, not road directions."
+            : customerLocation
+              ? `Customer location last shared ${formatAge(locationAgeSeconds ?? 0)}. The shop pin stays fixed at its saved address.`
+              : "The customer can optionally share their live location with this shop. The shop pin stays fixed at its saved address."}
+        </p>
 
         <div className="mt-3 flex flex-wrap justify-center gap-2">
           {role === "customer" ? (

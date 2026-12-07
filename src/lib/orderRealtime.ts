@@ -31,6 +31,21 @@ function getIo(): IoLike | null {
   return global.__pakalaleIo ?? null;
 }
 
+function emitToOrderParties(event: string, customerId: string, shopOwnerId: string | undefined, payload: unknown) {
+  const io = getIo();
+  if (!io) {
+    console.warn(`Order event ${event} was not sent: Socket.IO server is unavailable`);
+    return;
+  }
+
+  const recipients = new Set([customerId, shopOwnerId].filter((userId): userId is string => Boolean(userId)));
+  try {
+    for (const userId of recipients) io.to(`user:${userId}`).emit(event, payload);
+  } catch (error) {
+    console.error(`Failed to emit ${event}:`, error);
+  }
+}
+
 export function emitOrderStatusChanged(update: OrderStatusUpdate) {
   const io = getIo();
   if (!io) {
@@ -69,6 +84,36 @@ export function emitOrderStatusChanged(update: OrderStatusUpdate) {
   } catch (error) {
     console.error("Failed to emit order status update:", error);
   }
+}
+
+export function emitDeliveryArrived(update: {
+  orderId: string;
+  customerId: string;
+  shopOwnerId?: string;
+  shopName: string;
+}) {
+  const orderRef = `#${update.orderId.slice(-6).toUpperCase()}`;
+  emitToOrderParties("delivery_stage_changed", update.customerId, update.shopOwnerId, {
+    orderId: update.orderId,
+    deliveryStage: "delivery_arrived",
+    status: "delivery_in_progress",
+    title: `Courier arrived ${orderRef}`,
+    message: `The courier has arrived at your address from ${update.shopName}. Handover is pending; the customer will confirm receipt after delivery is complete.`,
+  });
+}
+
+export function emitCourierLocationUpdated(update: {
+  orderId: string;
+  customerId: string;
+  shopOwnerId?: string;
+  lat: number;
+  lng: number;
+  updatedAt: string;
+}) {
+  emitToOrderParties("courier_location_updated", update.customerId, update.shopOwnerId, {
+    orderId: update.orderId,
+    location: { lat: update.lat, lng: update.lng, updatedAt: update.updatedAt },
+  });
 }
 
 export function emitPickupLocationUpdated(update: PickupLocationUpdate) {
