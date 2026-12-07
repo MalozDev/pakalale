@@ -43,6 +43,11 @@ jobs:
           script_stop: true
           script: |
             set -euo pipefail
+
+            # A failed build leaves partial layers behind. Clean them up on the way out
+            # so one bad deploy cannot fill the disk and break every later deploy.
+            trap 'sudo docker image prune -f >/dev/null 2>&1 || true' EXIT
+
             cd /var/www/pakalale
 
             if [ ! -f .env ]; then
@@ -55,6 +60,32 @@ jobs:
             git checkout -f main
             git reset --hard origin/main
             echo "Deploying $(git rev-parse --short HEAD) - $(git log -1 --pretty=%s)"
+
+            # Reclaim disk before building. The root volume is small and each build
+            # needs a few GB of layer space on top of the images already on disk;
+            # running out mid-build fails with "no space left on device".
+            sudo docker container prune -f >/dev/null
+            sudo docker image prune -f >/dev/null
+
+            # A previous failed deploy can leave this tag on an image nothing uses
+            if sudo docker inspect pakalale:new >/dev/null 2>&1 \
+               && [ "$(sudo docker inspect pakalale:new --format '{{.Id}}')" \
+                    != "$(sudo docker inspect pakalale --format '{{.Image}}' 2>/dev/null || echo none)" ]; then
+              sudo docker rmi pakalale:new >/dev/null 2>&1 || true
+            fi
+
+            # Aim for at least 5GB free; the image alone is ~1.5GB and the build
+            # needs roughly twice that in transient layers.
+            avail_kb() { df -Pk /var/lib/docker | awk 'NR==2 {print $4}'; }
+            if [ "$(avail_kb)" -lt 5242880 ]; then
+              echo "::warning::Only $(( $(avail_kb) / 1024 ))MB free - pruning unused images"
+              sudo docker image prune -a -f --filter 'until=24h' >/dev/null || true
+            fi
+            if [ "$(avail_kb)" -lt 3145728 ]; then
+              echo "::error::Not enough disk to build: $(( $(avail_kb) / 1024 ))MB free, need ~3GB"
+              df -h / /var/lib/docker || true
+              exit 1
+            fi
 
             # Build the new image first; the running container keeps serving traffic
             sudo docker build -t pakalale:new .
