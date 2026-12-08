@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { logAdminAction, requireAdmin } from "@/lib/adminAuth";
 import { classifyOrderTransaction, getPendingTransactionStage, getPlatformRates } from "@/lib/adminTransactions";
 import { csvNextResponse } from "@/lib/csvExport";
+import { emitOrderStatusChanged } from "@/lib/orderRealtime";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const STATUS_TO_API = {
@@ -261,7 +262,10 @@ export async function PUT(request: NextRequest) {
       return NextResponse.json({ error: "orderId and action are required" }, { status: 400 });
     }
 
-    const order = await prisma.order.findUnique({ where: { id: orderId }, include: { escrow: true, items: true } });
+    const order = await prisma.order.findUnique({
+      where: { id: orderId },
+      include: { escrow: true, items: true, shop: { select: { ownerId: true } } },
+    });
     if (!order) return NextResponse.json({ error: "Transaction not found" }, { status: 404 });
 
     if (action === "refund") {
@@ -271,6 +275,15 @@ export async function PUT(request: NextRequest) {
         else await tx.orderEscrow.create({ data: { orderId, status: "Refunded", amount: order.total, goodsAmount: order.subtotal, deliveryFee: order.deliveryFee, refundedAt: new Date() } });
         const restocked = await tx.order.updateMany({ where: { id: order.id, inventoryRestockedAt: null }, data: { inventoryRestockedAt: new Date() } });
         if (restocked.count) for (const item of order.items) await tx.product.update({ where: { id: item.productId }, data: { stock: { increment: item.quantity }, isAvailable: true } });
+      });
+
+      emitOrderStatusChanged({
+        orderId: order.id,
+        customerId: order.customerId,
+        shopOwnerId: order.shop.ownerId,
+        status: "cancelled",
+        previousStatus: STATUS_TO_API[order.status],
+        deliveryMethod: order.deliveryMethod.toLowerCase(),
       });
 
       await logAdminAction({ admin: auth.admin, action: "order.refund", targetType: "order", targetId: order.id, targetLabel: order.escrow?.reference || order.id, details: { note, amount: Number(order.total) } });
@@ -306,6 +319,15 @@ export async function PUT(request: NextRequest) {
           for (const item of order.items) await tx.product.update({ where: { id: item.productId }, data: { soldCount: { increment: item.quantity }, lastSoldAt: new Date() } });
           await tx.shop.update({ where: { id: order.shopId }, data: { totalSales: { increment: 1 }, totalRevenue: { increment: order.total } } });
         }
+      });
+
+      emitOrderStatusChanged({
+        orderId: order.id,
+        customerId: order.customerId,
+        shopOwnerId: order.shop.ownerId,
+        status: "completed",
+        previousStatus: STATUS_TO_API[order.status],
+        deliveryMethod: order.deliveryMethod.toLowerCase(),
       });
 
       await logAdminAction({ admin: auth.admin, action: "order.release_escrow", targetType: "order", targetId: order.id, targetLabel: order.escrow?.reference || order.id, details: { note, amount: Number(order.total) } });

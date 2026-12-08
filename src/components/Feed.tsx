@@ -593,10 +593,10 @@ export default function Feed({ authorId, afterComposer }: FeedProps) {
 
       {/* Create Post Dialog */}
       {createPostMounted && (
-      <Dialog open={showCreatePost} onOpenChange={handleCreatePostOpenChange}>
-        <DialogContent className="w-[calc(100vw-2rem)] max-h-[85dvh] overflow-y-auto sm:max-w-md p-0">
-            <DialogHeader className="p-3 border-b border-border"><DialogTitle className="text-sm font-bold">{isShopOwner ? "Promote your business" : "Post what you’re looking for"}</DialogTitle></DialogHeader>
-          <div className="p-3 space-y-3">
+      <Dialog open={showCreatePost} onOpenChange={setShowCreatePost}>
+        <DialogContent className="flex max-h-[calc(100dvh-2rem)] w-[calc(100vw-2rem)] flex-col overflow-hidden p-0 sm:max-w-md">
+            <DialogHeader className="shrink-0 border-b border-border p-3"><DialogTitle className="text-sm font-bold">{isShopOwner ? "Promote your business" : "Post what you’re looking for"}</DialogTitle></DialogHeader>
+          <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
             <div className="flex items-center gap-2">
               <Avatar className="h-8 w-8"><AvatarImage src={user?.avatar} /><AvatarFallback className="bg-primary text-xs text-primary-foreground">{user?.firstName?.[0]}</AvatarFallback></Avatar>
               <span className="text-sm font-medium">{user?.firstName} {user?.lastName}</span>
@@ -655,13 +655,13 @@ export default function Feed({ authorId, afterComposer }: FeedProps) {
                     Clear all
                   </button>
                 </div>
-                <div className="grid max-h-44 grid-cols-4 gap-2 overflow-y-auto pr-1 sm:grid-cols-5">
+                <div className="flex min-w-0 max-w-full gap-2 overflow-x-auto">
                   {postMedia.map((media, i) => (
-                    <div key={i} className="relative aspect-square">
+                    <div key={i} className="relative shrink-0">
                       {media.type === "video" ? (
-                        <video src={media.url} className="h-full w-full object-cover rounded-lg" muted />
+                        <video src={media.url} className="h-20 w-20 object-cover rounded-lg" muted />
                       ) : (
-                        <MarketplaceImage src={media.url} className="h-full w-full rounded-lg" alt="" fit="cover" />
+                        <MarketplaceImage src={media.url} className="h-20 w-20 rounded-lg" alt="" fit="cover" />
                       )}
                       <button
                         type="button"
@@ -690,7 +690,9 @@ export default function Feed({ authorId, afterComposer }: FeedProps) {
               ))}</div>
             )}
 
-            <div className="flex items-center gap-2">
+          </div>
+          <div className="shrink-0 space-y-2 border-t border-border p-3">
+            <div className="flex min-w-0 flex-wrap items-center gap-1">
               <Button variant="ghost" size="sm" className="text-muted-foreground" onClick={handleMediaPick} disabled={mediaUploading}>
                 {mediaUploading ? <Loader2 className="h-4 w-4 mr-1 animate-spin" /> : <Image className="h-4 w-4 mr-1" />}
                 {mediaUploading ? `Uploading... ${Math.round(uploadProgress)}%` : "Photo/Video"}

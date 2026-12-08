@@ -94,6 +94,8 @@ export interface DeliverySnapshotInput {
 export interface DeliverySnapshot {
   stage: DeliveryStage;
   location?: GeoPoint & { updatedAt: string };
+  speedKmh?: number;
+  directionDegrees?: number;
   etaMinutes?: number;
   trackingUrl?: string;
   mock: boolean;

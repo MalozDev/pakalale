@@ -2,17 +2,17 @@ import crypto from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { Prisma, type OrderStatus as DbOrderStatus } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
+import { invalidateCache } from "@/lib/cache";
 import { createNotification } from "@/lib/notifications";
 import { getSessionUser } from "@/lib/session";
 import { emitOrderStatusChanged, emitPickupLocationUpdated } from "@/lib/orderRealtime";
-import { clearPickupProximity, getPickupProximity, recordPickupLocation } from "@/lib/pickupProximity";
+import { clearPickupProximity, getPickupMetrics, recordPickupLocation } from "@/lib/pickupProximity";
 import { cancelDelivery } from "@/lib/delivery";
 import { bookOrderCourier } from "@/lib/delivery/booking";
 import { DELIVERY_INTEGRATION_ENABLED } from "@/lib/delivery/config";
 import {
   DEFAULT_ORIGIN,
   addressHash,
-  distanceBetweenKm,
   mockDropoff,
   verifyQuote,
 } from "@/lib/delivery/pricing";
@@ -151,13 +151,16 @@ function serializeOrder(order: OrderWithRelations, view: "customer" | "owner" | 
     mock: order.delivery.isMock,
     error: order.delivery.errorMessage,
   } : undefined;
-  const customerDistanceKm = order.shop.latitude !== null && order.shop.longitude !== null
-    && order.customerLocationLat !== null && order.customerLocationLng !== null
-    ? distanceBetweenKm({ lat: order.shop.latitude, lng: order.shop.longitude }, { lat: order.customerLocationLat, lng: order.customerLocationLng })
-    : undefined;
-  const pickupProximity = typeof customerDistanceKm === "number"
-    ? getPickupProximity(order.id, customerDistanceKm)
-    : { speedKmh: null, etaMinutes: null };
+  const customerPickupLocation = order.customerLocationLat === null || order.customerLocationLng === null
+    ? null
+    : { lat: order.customerLocationLat, lng: order.customerLocationLng };
+  const pickupMetrics = getPickupMetrics(
+    order.id,
+    order.shop.latitude === null || order.shop.longitude === null
+      ? null
+      : { lat: order.shop.latitude, lng: order.shop.longitude },
+    customerPickupLocation
+  );
   return {
     id: order.id,
     status: STATUS_TO_API[order.status],
@@ -180,9 +183,9 @@ function serializeOrder(order: OrderWithRelations, view: "customer" | "owner" | 
     customerLocation: order.customerLocationLat === null || order.customerLocationLng === null
       ? undefined
       : { lat: order.customerLocationLat, lng: order.customerLocationLng, updatedAt: order.customerLocationUpdatedAt },
-    customerDistanceKm,
-    customerSpeedKmh: pickupProximity.speedKmh,
-    customerEtaMinutes: pickupProximity.etaMinutes,
+    customerDistanceKm: pickupMetrics.distanceKm ?? undefined,
+    customerSpeedKmh: pickupMetrics.customerSpeedKmh,
+    customerEtaMinutes: pickupMetrics.etaMinutes,
     customerId: { id: order.customer.id, firstName: order.customer.firstName, lastName: order.customer.lastName, email: order.customer.email },
     shopId: {
       id: order.shop.id,
@@ -458,6 +461,14 @@ export async function POST(request: NextRequest) {
     }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
 
     const orderRef = `#${order.id.slice(-6).toUpperCase()}`;
+    emitOrderStatusChanged({
+      orderId: order.id,
+      customerId: session.id,
+      shopOwnerId: shop.ownerId,
+      status: "order_placed",
+      deliveryMethod: deliveryMethod === "pickup" ? "pickup" : "yango",
+      actorId: session.id,
+    });
     const customer = await prisma.user.findUnique({ where: { id: session.id }, select: { firstName: true, lastName: true } });
     const customerName = [customer?.firstName, customer?.lastName].filter(Boolean).join(" ") || "Customer";
     const orderKind = deliveryMethod === "pickup" ? "pickup" : "delivery";
@@ -481,6 +492,7 @@ export async function POST(request: NextRequest) {
       }),
     ]).catch((error) => console.error("Order placed notifications failed:", error));
 
+    invalidateCache("analytics:");
     return NextResponse.json({ order: serializeOrder(order, "customer") }, { status: 201 });
   } catch (error) {
     if (error instanceof Error && error.message === "checkout_inventory_conflict") {
@@ -532,13 +544,14 @@ export async function PUT(request: NextRequest) {
       if (existing.customerLocationUpdatedAt && Date.now() - existing.customerLocationUpdatedAt.getTime() < 5_000) {
         return NextResponse.json({ error: "Please wait before sharing another location update" }, { status: 429 });
       }
-      updateData.customerLocationLat = body.customerLocation.lat;
-      updateData.customerLocationLng = body.customerLocation.lng;
+      const location = body.customerLocation as { lat: number; lng: number; accuracy?: number };
+      updateData.customerLocationLat = location.lat;
+      updateData.customerLocationLng = location.lng;
       updateData.customerLocationUpdatedAt = new Date();
       pickupLocationUpdate = {
-        lat: body.customerLocation.lat,
-        lng: body.customerLocation.lng,
-        accuracyMeters: body.customerLocation.accuracy ?? Number.POSITIVE_INFINITY,
+        lat: location.lat,
+        lng: location.lng,
+        accuracyMeters: location.accuracy ?? Number.POSITIVE_INFINITY,
       };
     }
     if (body.deliveryAgent && (isShopOwner || isAdmin)) {
@@ -672,24 +685,27 @@ export async function PUT(request: NextRequest) {
       } else {
         clearPickupProximity(existing.id);
       }
-      const distanceKm = locationUpdate && existing.shop.latitude !== null && existing.shop.longitude !== null
-        ? distanceBetweenKm(
-            { lat: existing.shop.latitude, lng: existing.shop.longitude },
-            locationUpdate
-          )
-        : undefined;
-      const proximity = typeof distanceKm === "number"
-        ? getPickupProximity(existing.id, distanceKm)
-        : { speedKmh: null, etaMinutes: null };
+      const customerLocation = locationUpdate || (body.stopSharingPickupLocation
+        ? null
+        : existing.customerLocationLat === null || existing.customerLocationLng === null
+          ? null
+          : { lat: existing.customerLocationLat, lng: existing.customerLocationLng });
+      const metrics = getPickupMetrics(
+        existing.id,
+        existing.shop.latitude === null || existing.shop.longitude === null
+          ? null
+          : { lat: existing.shop.latitude, lng: existing.shop.longitude },
+        customerLocation
+      );
       emitPickupLocationUpdated({
         orderId: existing.id,
         customerId: existing.customerId,
         shopOwnerId: existing.shop.ownerId,
         updatedAt: new Date().toISOString(),
         sharing,
-        distanceKm,
-        speedKmh: proximity.speedKmh,
-        etaMinutes: proximity.etaMinutes,
+        distanceKm: metrics.distanceKm ?? undefined,
+        speedKmh: metrics.customerSpeedKmh,
+        etaMinutes: metrics.etaMinutes,
       });
     }
 
@@ -728,6 +744,19 @@ export async function PUT(request: NextRequest) {
     }
 
     if (next) {
+      emitOrderStatusChanged({
+        orderId: existing.id,
+        customerId: existing.customerId,
+        shopOwnerId: existing.shop.ownerId,
+        status: next,
+        previousStatus: current,
+        deliveryMethod: existing.deliveryMethod === "Pickup" ? "pickup" : "yango",
+        actorId: session.id,
+        ...(next === "cancelled" && typeof body.cancellationReason === "string"
+          ? { cancellationReason: String(body.cancellationReason).trim().slice(0, 500) }
+          : {}),
+      });
+      invalidateCache("analytics:");
       const orderRef = `#${existing.id.slice(-6).toUpperCase()}`;
       const customerId = existing.customerId.toString();
       const shopOwnerId = existing.shop.ownerId?.toString();

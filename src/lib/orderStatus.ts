@@ -60,6 +60,18 @@ export function isOrderStatus(value: unknown): value is OrderStatus {
  * "Order placed".
  */
 const LEGACY_STATUS_MAP: Record<string, OrderStatus> = {
+  // Prisma enum values (PascalCase) returned by the database layer. These
+  // must normalize to the same lowercase API statuses the UI relies on;
+  // otherwise backend endpoints that call normalizeOrderStatus on raw
+  // Prisma rows misclassify every order as "order_placed".
+  OrderPlaced: "order_placed",
+  Approved: "approved",
+  AgentAssigned: "agent_assigned",
+  DeliveryInProgress: "delivery_in_progress",
+  Delivered: "delivered",
+  Completed: "completed",
+  Cancelled: "cancelled",
+  // Legacy statuses from orders created before the current flow.
   order_received: "order_placed",
   pending: "order_placed",
   new: "order_placed",
@@ -82,8 +94,15 @@ export function normalizeOrderStatus(status: unknown): OrderStatus {
   return "order_placed";
 }
 
-export function orderStatusLabel(status: string, deliveryMethod?: string) {
+export function orderStatusLabel(status: string, deliveryMethod?: string, deliveryStage?: string) {
   const normalized = normalizeOrderStatus(status);
+  if (
+    deliveryMethod !== "pickup" &&
+    normalized === "delivery_in_progress" &&
+    deliveryStage === "delivery_arrived"
+  ) {
+    return "Arrived - handover pending";
+  }
   if (deliveryMethod === "pickup" && PICKUP_LABELS[normalized]) {
     return PICKUP_LABELS[normalized] as string;
   }

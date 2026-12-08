@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import {
   ExternalLink,
   Loader2,
@@ -16,6 +17,11 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { canTrackCourier } from "@/lib/orderStatus";
 import { cn } from "@/lib/utils";
 
+const DeliveryMap = dynamic(() => import("./DeliveryMap"), {
+  ssr: false,
+  loading: () => <div className="h-56 w-full animate-pulse bg-muted" aria-label="Loading map" />,
+});
+
 interface AgentInfo {
   name?: string;
   phone?: string;
@@ -25,11 +31,14 @@ interface AgentInfo {
 
 interface TrackingData {
   orderId: string;
+  shopName?: string;
   status: string;
   provider?: string;
   stage: string;
   mock?: boolean;
   etaMinutes?: number;
+  speedKmh?: number;
+  directionDegrees?: number;
   trackingUrl?: string;
   location?: { lat: number; lng: number; updatedAt?: string };
   agent?: AgentInfo;
@@ -60,7 +69,7 @@ const STAGE_LABELS: Record<string, string> = {
   performer_found: "Courier heading to shop",
   pickup_arrived: "Courier at the shop",
   picked_up: "On the way to you",
-  delivery_arrived: "Courier is nearby",
+  delivery_arrived: "Arrived - hand over the product",
   delivered: "Delivered",
   cancelled: "Delivery cancelled",
   failed: "Booking failed",
@@ -156,6 +165,28 @@ export default function DeliveryTracker({
     return () => clearInterval(timer);
   }, [active, open, load]);
 
+  useEffect(() => {
+    const handleOrderUpdate = (event: Event) => {
+      const update = (event as CustomEvent<{ orderId?: string }>).detail;
+      if (update?.orderId === orderId) void load();
+    };
+    const handleCourierLocation = (event: Event) => {
+      const update = (event as CustomEvent<{
+        orderId?: string;
+        location?: { lat: number; lng: number; updatedAt: string };
+      }>).detail;
+      if (update?.orderId !== orderId || !update.location) return;
+      setTracking((current) => current ? { ...current, location: update.location } : current);
+    };
+
+    window.addEventListener("order-status-changed", handleOrderUpdate);
+    window.addEventListener("courier-location-updated", handleCourierLocation);
+    return () => {
+      window.removeEventListener("order-status-changed", handleOrderUpdate);
+      window.removeEventListener("courier-location-updated", handleCourierLocation);
+    };
+  }, [load, orderId]);
+
   const refresh = async () => {
     setLoading(true);
     await load();
@@ -177,24 +208,36 @@ export default function DeliveryTracker({
   const stage = tracking?.stage || "booked";
   const stageLabel = STAGE_LABELS[stage] || "Delivery in progress";
   const courier = tracking?.agent;
+  const paceLabel = typeof tracking?.speedKmh === "number"
+    ? tracking.speedKmh < 0.5
+      ? "Stopped"
+      : `${Math.round(tracking.speedKmh)} km/h`
+    : "Waiting for GPS";
 
   return (
     <>
-      <Button
-        type="button"
-        variant="outline"
-        size={compact ? "sm" : "default"}
-        className={compact ? "h-9 px-2.5" : undefined}
-        onClick={() => handleOpenChange(true)}
-        aria-label="Track the courier"
-      >
-        <Truck className="h-4 w-4" />
-        {!compact && (
-          <span className="ml-2">
-            {tracking?.mock ? "Track courier (demo)" : "Track courier"}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button
+          type="button"
+          variant="outline"
+          size={compact ? "sm" : "default"}
+          className={compact ? "h-9 px-2.5" : undefined}
+          onClick={() => handleOpenChange(true)}
+          aria-label="Track the courier"
+        >
+          <Truck className="h-4 w-4" />
+          {!compact && (
+            <span className="ml-2">
+              {tracking?.mock ? "Track courier (demo)" : "Track courier"}
+            </span>
+          )}
+        </Button>
+        {stage === "delivery_arrived" && (
+          <span className="rounded-full bg-amber-500/15 px-2.5 py-1 text-[10px] font-semibold text-amber-800 dark:text-amber-200" role="status">
+            Arrived - handover pending
           </span>
         )}
-      </Button>
+      </div>
 
       <Dialog open={open} onOpenChange={handleOpenChange}>
         <DialogContent className="max-h-[90vh] max-w-md overflow-y-auto">
@@ -208,16 +251,24 @@ export default function DeliveryTracker({
           </DialogHeader>
 
           <div className="space-y-3 text-sm">
-            <div className="flex items-center justify-between gap-2 rounded-lg bg-muted/60 px-3 py-2">
+            <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg bg-muted/60 px-3 py-2">
               <span className="font-semibold">{stageLabel}</span>
-              <span className="text-xs text-muted-foreground">
-                {typeof tracking?.etaMinutes === "number"
-                  ? tracking.etaMinutes > 0
-                    ? `~${tracking.etaMinutes} min`
-                    : "Arrived"
-                  : ""}
-              </span>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+                <span>
+                  {typeof tracking?.etaMinutes === "number"
+                    ? tracking.etaMinutes > 0
+                      ? `~${tracking.etaMinutes} min`
+                      : "Arrived"
+                    : ""}
+                </span>
+                <span aria-live="polite">Pace: {paceLabel}</span>
+              </div>
             </div>
+            {stage === "delivery_arrived" && (
+              <p className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                The courier has arrived. Handover is pending; you can confirm receipt after delivery is complete.
+              </p>
+            )}
 
             {courier?.name && (
               <div className="rounded-lg border border-border p-3">
@@ -236,15 +287,21 @@ export default function DeliveryTracker({
 
             {hasFix ? (
               <div className="overflow-hidden rounded-lg border border-border">
-                <iframe
-                  key={`${location!.lat},${location!.lng}`}
-                  title="Courier position"
-                  className="h-52 w-full"
-                  loading="lazy"
-                  src={`https://www.openstreetmap.org/export/embed.html?bbox=${location!.lng - 0.012}%2C${location!.lat - 0.009}%2C${location!.lng + 0.012}%2C${location!.lat + 0.009}&layer=mapnik&marker=${location!.lat}%2C${location!.lng}`}
+                <DeliveryMap
+                  shopLabel={tracking?.shopName || "Shop"}
+                  courierLabel={courier?.name || "Courier"}
+                  customerLabel="Customer"
+                  pickup={tracking?.pickup}
+                  courier={{ lat: location!.lat, lng: location!.lng }}
+                  dropoff={tracking?.dropoff}
                 />
-                <div className="flex items-center justify-between gap-2 bg-card px-3 py-2 text-[11px] text-muted-foreground">
-                  <span>Courier position {relativeTime(location!.updatedAt)}</span>
+                <div className="flex flex-wrap items-center justify-between gap-2 bg-card px-3 py-2 text-[11px] text-muted-foreground">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                    <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-full bg-brand" />{tracking?.shopName || "Shop"}</span>
+                    <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-full bg-amber-500" />{courier?.name || "Courier"}</span>
+                    <span className="inline-flex items-center gap-1"><i className="h-2.5 w-2.5 rounded-full bg-emerald-600" />Customer</span>
+                    <span>Updated {relativeTime(location!.updatedAt)}</span>
+                  </div>
                   <a
                     href={mapUrl(location!.lat, location!.lng)}
                     target="_blank"

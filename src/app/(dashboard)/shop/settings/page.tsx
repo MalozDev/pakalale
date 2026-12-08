@@ -13,17 +13,11 @@ import {
   LogOut,
   Loader2,
   Camera,
-  Store,
   Tag,
   X,
-  ImageIcon,
   Bell,
   CalendarCheck,
-  LocateFixed,
-  ExternalLink,
-  Trash2,
 } from "lucide-react";
-import PickupMap from "@/components/orders/PickupMap";
 import { useAuthStore } from "@/store/authStore";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -89,8 +83,9 @@ export default function ShopSettingsPage() {
   });
   const [closedDays, setClosedDays] = useState<Record<string, boolean>>({});
   const [saving, setSaving] = useState(false);
-  const [locating, setLocating] = useState(false);
-  const { upload: uploadFile, uploading, progress: uploadProgress } = useUpload({ folder: "pakalale/shop" });
+  const [locatingShop, setLocatingShop] = useState(false);
+  const [shopCoordinates, setShopCoordinates] = useState<{ lat: number; lng: number; accuracy: number | null } | null>(null);
+  const { upload: uploadFile, uploading, progress: uploadProgress, error: uploadError } = useUpload({ folder: "pakalale/shop" });
   const [locations, setLocations] = useState<
     Array<{ id: string; name: string; slug: string }>
   >([]);
@@ -138,40 +133,9 @@ export default function ShopSettingsPage() {
           })
         ) as Record<string, string>,
       });
+      setShopCoordinates(s.coordinates ? { ...s.coordinates, accuracy: null } : null);
     }
   }, [shopData]);
-
-  // Pins the shop where the owner is standing; the preview map below updates
-  // immediately so they can confirm the spot before saving.
-  const locateShop = () => {
-    if (!("geolocation" in navigator)) {
-      toast.error("This device cannot read its location");
-      return;
-    }
-    setLocating(true);
-    navigator.geolocation.getCurrentPosition(
-      (position) => {
-        setShopForm((previous) => ({
-          ...previous,
-          coordinates: {
-            lat: Number(position.coords.latitude.toFixed(6)),
-            lng: Number(position.coords.longitude.toFixed(6)),
-          },
-        }));
-        setLocating(false);
-        toast.success("Shop pin set. Save changes to keep it.");
-      },
-      (cause) => {
-        setLocating(false);
-        toast.error(
-          cause.code === cause.PERMISSION_DENIED
-            ? "Location permission was blocked. Allow it in your browser settings."
-            : "Could not read your location. Make sure GPS is on."
-        );
-      },
-      { enableHighAccuracy: true, timeout: 20_000 }
-    );
-  };
 
   const handleLogout = () => {
     logout();
@@ -182,7 +146,9 @@ export default function ShopSettingsPage() {
     e: React.ChangeEvent<HTMLInputElement>,
     type: "profileImage" | "coverImage"
   ) => {
-    const file = e.target.files?.[0];
+    const input = e.target;
+    const file = input.files?.[0];
+    input.value = "";
     if (!file) return;
     const result = await uploadFile(file);
     if (result?.url) {
@@ -200,6 +166,43 @@ export default function ShopSettingsPage() {
     }));
   };
 
+  const captureShopLocation = () => {
+    if (!navigator.geolocation) {
+      toast.error("This browser cannot access GPS location");
+      return;
+    }
+
+    setLocatingShop(true);
+    navigator.geolocation.getCurrentPosition(
+      ({ coords }) => {
+        const accuracy = Math.round(coords.accuracy);
+        if (
+          !Number.isFinite(coords.latitude) ||
+          !Number.isFinite(coords.longitude) ||
+          !Number.isFinite(accuracy) ||
+          accuracy > 75
+        ) {
+          toast.error(`GPS accuracy is ±${accuracy} m. Move outdoors and retry for a more precise shop pin.`);
+          setLocatingShop(false);
+          return;
+        }
+        setShopCoordinates({ lat: coords.latitude, lng: coords.longitude, accuracy });
+        toast.success(`GPS pin captured (±${accuracy} m). Save changes to publish it.`);
+        setLocatingShop(false);
+      },
+      (error) => {
+        const message = error.code === error.PERMISSION_DENIED
+          ? "Allow location access in your browser settings, then try again."
+          : error.code === error.TIMEOUT
+            ? "GPS did not return a fix in time. Move outdoors and try again."
+            : "Could not get a GPS fix. Make sure location services are enabled.";
+        toast.error(message);
+        setLocatingShop(false);
+      },
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 30_000 }
+    );
+  };
+
   const handleSave = async () => {
     if (!user?.id) return;
     setSaving(true);
@@ -209,7 +212,7 @@ export default function ShopSettingsPage() {
         description: shopForm.description,
         locationId: shopForm.locationId,
         physicalAddress: shopForm.physicalAddress,
-        coordinates: shopForm.coordinates,
+        ...(shopCoordinates ? { coordinates: { lat: shopCoordinates.lat, lng: shopCoordinates.lng } } : {}),
         contact: {
           phone: shopForm.phone,
           email: shopForm.email,
@@ -265,18 +268,13 @@ export default function ShopSettingsPage() {
                 {/* Cover Image */}
                 <div className="relative h-32 bg-gradient-to-r from-primary/20 to-amber-golden/20">
                   <ImageWithFallback src={shopForm.coverImage} fallbackSrc={DEFAULT_SHOP_COVER} alt="Shop cover" className="w-full h-full object-cover" />
-                  {uploading && (
-                    <div className="absolute bottom-0 left-0 right-0">
-                      <UploadProgressBar uploading={uploading} progress={uploadProgress} showLabel={false} />
-                    </div>
-                  )}
                   <button
                     onClick={() => {
-                      fileInputRef.current?.click();
                       fileInputRef.current?.setAttribute(
                         "data-type",
                         "coverImage"
                       );
+                      fileInputRef.current?.click();
                     }}
                     className="absolute inset-0 flex items-center justify-center bg-black/30 opacity-0 hover:opacity-100 transition-opacity"
                   >
@@ -290,11 +288,11 @@ export default function ShopSettingsPage() {
                     <ImageWithFallback src={shopForm.profileImage} fallbackSrc={DEFAULT_SHOP_COVER} alt="Shop profile" className="w-full h-full object-cover" />
                     <button
                       onClick={() => {
-                        fileInputRef.current?.click();
                         fileInputRef.current?.setAttribute(
                           "data-type",
                           "profileImage"
                         );
+                        fileInputRef.current?.click();
                       }}
                       className="absolute inset-0 flex items-center justify-center bg-black/40 opacity-0 hover:opacity-100 transition-opacity rounded-full"
                     >
@@ -317,6 +315,7 @@ export default function ShopSettingsPage() {
                 />
               </CardContent>
             </Card>
+            <UploadProgressBar uploading={uploading} progress={uploadProgress} error={uploadError} />
 
             {/* Shop Details */}
             <Card className="bg-card border-border">
@@ -428,78 +427,28 @@ export default function ShopSettingsPage() {
                     </div>
                   </div>
                 </div>
-                {/* Exact shop pin used by pickup maps and Google Maps directions */}
-                <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div>
-                      <Label className="text-xs">Shop map pin</Label>
-                      <p className="text-[10px] text-muted-foreground">
-                        Customers open this exact pin in Google Maps when they collect an order.
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-border p-3">
+                  <div className="flex min-w-0 items-start gap-2.5">
+                    <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-brand" />
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold">Fixed shop map pin</p>
+                      <p className="mt-0.5 text-[10px] text-muted-foreground">
+                        {shopCoordinates
+                          ? shopCoordinates.accuracy === null
+                            ? "A GPS pin is saved for this storefront."
+                            : `GPS fix captured with ±${shopCoordinates.accuracy} m accuracy.`
+                          : "No GPS pin saved yet."}
                       </p>
                     </div>
-                    {shopForm.coordinates && (
-                      <a
-                        href={`https://www.google.com/maps/search/?api=1&query=${shopForm.coordinates.lat},${shopForm.coordinates.lng}`}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-background px-2.5 py-1 text-[10px] font-semibold text-brand hover:bg-muted"
-                      >
-                        <ExternalLink className="h-3 w-3" /> Open
-                      </a>
-                    )}
                   </div>
-
-                  {shopForm.coordinates ? (
-                    <>
-                      <PickupMap
-                        shop={{ ...shopForm.coordinates, name: shopForm.name || "Your shop" }}
-                        height={160}
-                      />
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <p className="text-[10px] tabular-nums text-muted-foreground">
-                          {shopForm.coordinates.lat.toFixed(5)}, {shopForm.coordinates.lng.toFixed(5)}
-                        </p>
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={locateShop}
-                            disabled={locating}
-                            className="inline-flex items-center gap-1 rounded-full border border-border bg-background px-2.5 py-1 text-[10px] font-medium hover:bg-muted disabled:opacity-60"
-                          >
-                            {locating ? (
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                            ) : (
-                              <LocateFixed className="h-3 w-3" />
-                            )}
-                            Update pin
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setShopForm((previous) => ({ ...previous, coordinates: null }))}
-                            className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[10px] font-medium text-muted-foreground hover:text-destructive"
-                          >
-                            <Trash2 className="h-3 w-3" /> Remove
-                          </button>
-                        </div>
-                      </div>
-                    </>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={locateShop}
-                      disabled={locating}
-                      className="inline-flex items-center gap-1.5 rounded-full border border-brand/30 bg-background px-3 py-1.5 text-xs font-semibold text-brand hover:bg-muted disabled:opacity-60"
-                    >
-                      {locating ? (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                      ) : (
-                        <LocateFixed className="h-3.5 w-3.5" />
-                      )}
-                      Use my current location
-                    </button>
-                  )}
+                  <Button type="button" size="sm" variant="outline" onClick={captureShopLocation} disabled={locatingShop || saving}>
+                    {locatingShop ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <MapPin className="mr-1.5 h-4 w-4" />}
+                    {locatingShop ? "Getting GPS fix..." : shopCoordinates ? "Refresh GPS pin" : "Set from GPS"}
+                  </Button>
+                  <p className="basis-full text-[10px] text-muted-foreground">
+                    Capture this while at the storefront. Uses device GPS; manual coordinates are not accepted.
+                  </p>
                 </div>
-
                 <div className="space-y-1.5">
                   <Label className="text-xs">Email</Label>
                   <div className="relative">
@@ -660,14 +609,14 @@ export default function ShopSettingsPage() {
                 <Button
                   className="w-full bg-primary text-primary-foreground hover:bg-primary/90"
                   onClick={handleSave}
-                  disabled={saving}
+                  disabled={saving || uploading || locatingShop}
                 >
-                  {saving ? (
+                  {saving || uploading || locatingShop ? (
                     <Loader2 className="h-4 w-4 animate-spin mr-1" />
                   ) : (
                     <Save className="h-4 w-4 mr-1" />
                   )}
-                  {saving ? "Saving..." : "Save Changes"}
+                  {locatingShop ? "Getting GPS fix..." : uploading ? "Uploading image..." : saving ? "Saving..." : "Save Changes"}
                 </Button>
               </CardContent>
             </Card>

@@ -2,6 +2,17 @@
 @import "tw-animate-css";
 @import "shadcn/tailwind.css";
 
+.live-tracking-tooltip {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--background);
+  color: var(--foreground);
+  box-shadow: 0 2px 8px rgb(0 0 0 / 18%);
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 7px;
+}
+
 @custom-variant dark (&:is(.dark *));
 
 @theme inline {

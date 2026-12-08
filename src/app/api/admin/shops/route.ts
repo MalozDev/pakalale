@@ -124,7 +124,7 @@ export async function PUT(request: NextRequest) {
     if (typeof shopId !== "string" || !UUID_PATTERN.test(shopId) || typeof action !== "string") {
       return NextResponse.json({ error: "Missing required fields" }, { status: 400 });
     }
-    const shop = await prisma.shop.findUnique({ where: { id: shopId }, select: { id: true, ownerId: true, name: true, status: true, verifiedAt: true } });
+    const shop = await prisma.shop.findUnique({ where: { id: shopId }, select: { id: true, ownerId: true, name: true, status: true, verifiedAt: true, updatedAt: true } });
     if (!shop) return NextResponse.json({ error: "Shop not found" }, { status: 404 });
     const now = new Date();
     let status: ShopStatus | undefined;
@@ -188,7 +188,7 @@ export async function PUT(request: NextRequest) {
       await createNotification({ userId: shop.ownerId, type: "shop", title: notification.title, message: notification.message, actionUrl: "/shop/settings", relatedId: shop.id });
     }
     await logAdminAction({ admin: auth.admin, action: actionName, targetType: "shop", targetId: shop.id, targetLabel: shop.name, details: { reason, notes } });
-    return NextResponse.json({ success: true, ...(status ? { status: status.toLowerCase() } : {}) });
+    return NextResponse.json({ success: true, status: status?.toLowerCase(), updatedAt: now.getTime() });
   } catch (error) {
     console.error("Admin shops PUT error:", error);
     return NextResponse.json({ error: "Failed to update shop" }, { status: 500 });

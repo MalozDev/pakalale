@@ -4,7 +4,7 @@ import { createNotification } from "@/lib/notifications";
 import { getSessionUser } from "@/lib/session";
 import { DELIVERY_INTEGRATION_ENABLED } from "@/lib/delivery/config";
 import { getDeliverySnapshot } from "@/lib/delivery";
-import { emitOrderStatusChanged } from "@/lib/orderRealtime";
+import { emitDeliveryArrived, emitOrderStatusChanged } from "@/lib/orderRealtime";
 import { routeFor } from "@/lib/delivery/booking";
 import type { DeliverySnapshotInput } from "@/lib/delivery/types";
 
@@ -104,6 +104,7 @@ export async function GET(request: NextRequest) {
     };
 
     let nextStatus = status;
+    let deliveryArrived = false;
     if (snapshot.stage === "delivered" && status === "delivery_in_progress") {
       const delivered = await prisma.$transaction(async (tx) => {
         const claimed = await tx.order.updateMany({ where: { id: order.id, status: "DeliveryInProgress" }, data: { status: "Delivered" } });
@@ -145,19 +146,40 @@ export async function GET(request: NextRequest) {
       }
     } else {
       await prisma.$transaction(async (tx) => {
-        if (order.delivery) await tx.orderDelivery.update({ where: { orderId: order.id }, data: deliveryData });
+        if (order.delivery) {
+          const changedStage = await tx.orderDelivery.updateMany({
+            where: { orderId: order.id, stage: { not: snapshot.stage } },
+            data: deliveryData,
+          });
+          deliveryArrived = snapshot.stage === "delivery_arrived" && changedStage.count > 0;
+          if (changedStage.count === 0) {
+            await tx.orderDelivery.update({ where: { orderId: order.id }, data: deliveryData });
+          }
+        }
         if (snapshot.location) await tx.order.update({ where: { id: order.id }, data: { deliveryAgentLat: snapshot.location.lat, deliveryAgentLng: snapshot.location.lng, deliveryAgentLocationUpdatedAt: new Date(snapshot.location.updatedAt) } });
+      });
+    }
+
+    if (deliveryArrived) {
+      emitDeliveryArrived({
+        orderId: order.id,
+        customerId: order.customerId,
+        shopOwnerId: order.shop.ownerId,
+        shopName: order.shop.name || "the shop",
       });
     }
 
     return NextResponse.json({
       tracking: {
         orderId: order.id,
+        shopName: order.shop.name || "Shop",
         status: nextStatus,
         provider: order.delivery?.provider.toLowerCase() || "yango",
         stage: snapshot.stage,
         mock: snapshot.mock,
         etaMinutes: snapshot.etaMinutes ?? order.delivery?.etaMinutes,
+        speedKmh: snapshot.speedKmh,
+        directionDegrees: snapshot.directionDegrees,
         trackingUrl: snapshot.trackingUrl || order.delivery?.trackingUrl,
         location: snapshot.location || (order.deliveryAgentLat === null || order.deliveryAgentLng === null ? undefined : { lat: order.deliveryAgentLat, lng: order.deliveryAgentLng, updatedAt: order.deliveryAgentLocationUpdatedAt }),
         agent: {

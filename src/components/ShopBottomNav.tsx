@@ -57,11 +57,16 @@ export default function ShopBottomNav() {
     const handleVisibility = () => {
       if (document.visibilityState === "visible") fetchCounts();
     };
+    const handleOrderStatusChanged = () => {
+      void fetchCounts();
+    };
     document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("order-status-changed", handleOrderStatusChanged);
 
     return () => {
       clearInterval(iv);
       document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("order-status-changed", handleOrderStatusChanged);
     };
   }, [user?.id, setUnreadCount, setChatUnread]);
 

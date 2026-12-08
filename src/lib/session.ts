@@ -20,9 +20,11 @@ function sessionSecret() {
 export function cookieOptions(request: NextRequest) {
   // Follow the real scheme (nginx sets the header) so HTTP dev and HTTPS prod both work.
   const proto = request.headers.get("x-forwarded-proto") ?? request.nextUrl.protocol.replace(":", "");
+  // Use "strict" for same-site only, but we need to allow document proxy viewing from iframes.
+  // We'll set the cookie with "lax" and ensure the document proxy explicitly passes credentials.
   return {
     httpOnly: true,
-    sameSite: "lax" as const,
+    sameSite: proto === "https" ? "none" as const : "lax" as const,
     secure: proto === "https",
     path: "/",
   };

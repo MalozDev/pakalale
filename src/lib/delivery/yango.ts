@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { haversineKm } from "../geo";
 import { estimateEtaMinutes, hashString } from "./pricing";
 import type {
   DeliveryAgentInfo,
@@ -47,19 +48,28 @@ function apiUrl() {
   return (process.env.YANGO_DELIVERY_API_URL || DEFAULT_API_URL).replace(/\/$/, "");
 }
 
-async function yangoRequest<T>(path: string, body: Record<string, unknown>): Promise<T> {
+async function yangoRequest<T>(
+  path: string,
+  body: Record<string, unknown>,
+  method: "GET" | "POST" = "POST"
+): Promise<T> {
   const token = process.env.YANGO_DELIVERY_TOKEN;
   if (!token) throw new Error("Yango Delivery is not configured");
 
-  const url = `${apiUrl()}${path}${path.includes("?") ? "&" : "?"}request_id=${crypto.randomUUID()}`;
+  const url = new URL(`${apiUrl()}${path}`);
+  if (method === "GET") {
+    for (const [key, value] of Object.entries(body)) url.searchParams.set(key, String(value));
+  } else {
+    url.searchParams.set("request_id", crypto.randomUUID());
+  }
   const response = await fetch(url, {
-    method: "POST",
+    method,
     headers: {
       Authorization: `Bearer ${token}`,
       "Content-Type": "application/json",
       ...(process.env.YANGO_COUNTRY_CODE ? { "X-Country": process.env.YANGO_COUNTRY_CODE } : {}),
     },
-    body: JSON.stringify(body),
+    ...(method === "POST" ? { body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(10_000),
   });
   if (!response.ok) {
@@ -85,7 +95,42 @@ interface YangoClaim {
     car_type?: string;
     rating?: number;
   };
-  route_points?: Array<{ coordinates?: [number, number]; type?: string }>;
+  route_points?: Array<{ coordinates?: [number, number]; type?: string; sharing_link?: string }>;
+}
+
+interface YangoPerformerPosition {
+  lat?: number;
+  lon?: number;
+  timestamp?: number;
+  speed?: number;
+  direction?: number;
+}
+
+export function parseYangoPosition(position?: YangoPerformerPosition) {
+  if (
+    !position ||
+    typeof position.lat !== "number" ||
+    !Number.isFinite(position.lat) ||
+    typeof position.lon !== "number" ||
+    !Number.isFinite(position.lon)
+  ) {
+    return null;
+  }
+
+  const timestamp = position.timestamp;
+  const timestampMs = typeof timestamp === "number" && Number.isFinite(timestamp)
+    ? timestamp > 1_000_000_000_000 ? timestamp : timestamp * 1000
+    : Date.now();
+
+  return {
+    location: { lat: position.lat, lng: position.lon, updatedAt: new Date(timestampMs).toISOString() },
+    speedKmh: typeof position.speed === "number" && Number.isFinite(position.speed) && position.speed >= 0
+      ? Math.round(position.speed * 36) / 10
+      : undefined,
+    directionDegrees: typeof position.direction === "number" && Number.isFinite(position.direction)
+      ? position.direction
+      : undefined,
+  };
 }
 
 const YANGO_STAGE_MAP: Record<string, DeliveryStage> = {
@@ -189,20 +234,19 @@ export async function getYangoSnapshot(input: DeliverySnapshotInput): Promise<De
 
   const [info, position] = await Promise.all([
     yangoRequest<YangoClaim>("/claims/info", { claim_id: input.externalId }),
-    yangoRequest<{ position?: [number, number] }>("/claims/performer-position", {
+    yangoRequest<{ position?: YangoPerformerPosition; route_points?: YangoClaim["route_points"] }>("/claims/performer-position", {
       claim_id: input.externalId,
-    }).catch(() => ({ position: undefined })),
+    }, "GET").catch(() => ({ position: undefined, route_points: undefined })),
   ]);
 
-  const [lng, lat] = position.position || [];
+  const performerPosition = parseYangoPosition(position.position);
   return {
     stage: mapYangoStage(info.status),
-    location:
-      typeof lat === "number" && typeof lng === "number"
-        ? { lat, lng, updatedAt: new Date().toISOString() }
-        : undefined,
+    location: performerPosition?.location,
+    speedKmh: performerPosition?.speedKmh,
+    directionDegrees: performerPosition?.directionDegrees,
     etaMinutes: info.eta ? Math.max(1, Math.round(info.eta / 60)) : undefined,
-    trackingUrl: info.tracking_link,
+    trackingUrl: info.tracking_link || position.route_points?.find((point) => point.type === "destination")?.sharing_link,
     mock: false,
   };
 }
@@ -248,6 +292,10 @@ function pointBetween(from: GeoPoint, to: GeoPoint, t: number): GeoPoint {
   return { lat: lerp(from.lat, to.lat, t), lng: lerp(from.lng, to.lng, t) };
 }
 
+function segmentSpeedKmh(from: GeoPoint, to: GeoPoint, durationMs: number) {
+  return Math.round((haversineKm(from, to) / (durationMs / 3_600_000)) * 10) / 10;
+}
+
 function mockSnapshot(input: DeliverySnapshotInput): DeliverySnapshot {
   const now = Date.now();
   const at = new Date(now).toISOString();
@@ -260,6 +308,7 @@ function mockSnapshot(input: DeliverySnapshotInput): DeliverySnapshot {
     return {
       stage: "delivered",
       location: { ...input.dropoff, updatedAt: at },
+      speedKmh: 0,
       etaMinutes: 0,
       mock: true,
     };
@@ -281,6 +330,7 @@ function mockSnapshot(input: DeliverySnapshotInput): DeliverySnapshot {
     return {
       stage,
       location: { ...pointBetween(input.pickup, input.dropoff, progress), updatedAt: at },
+      speedKmh: progress >= 1 ? 0 : segmentSpeedKmh(input.pickup, input.dropoff, MOCK_TRANSIT_MS),
       etaMinutes: Math.max(0, Math.ceil(((1 - progress) * MOCK_TRANSIT_MS) / 60_000)),
       mock: true,
     };
@@ -292,6 +342,7 @@ function mockSnapshot(input: DeliverySnapshotInput): DeliverySnapshot {
     return {
       stage: progress >= 1 ? "pickup_arrived" : "performer_found",
       location: { ...pointBetween(courierStart, input.pickup, progress), updatedAt: at },
+      speedKmh: progress >= 1 ? 0 : segmentSpeedKmh(courierStart, input.pickup, MOCK_TO_SHOP_MS),
       etaMinutes: Math.max(0, Math.ceil(((1 - progress) * MOCK_TO_SHOP_MS) / 60_000)),
       mock: true,
     };
