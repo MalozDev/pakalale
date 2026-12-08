@@ -90,7 +90,7 @@ export async function GET(request: NextRequest) {
         author: { id: post.author.id, name: authorName || "Pakalale user", avatar: ownerShop?.profileImageUrl || post.author.avatarUrl, role: post.author.role === "ShopOwner" ? "shop_owner" : post.author.role.toLowerCase(), shopId: ownerShop?.id || null, shopLocationId: ownerShop?.locationId || null, isShopVerified: ownerShop?.status === "Verified" },
         locationId: post.location?.slug || post.locationId,
         likes: post._count.likes,
-        likedBy: post.likes.length && viewerId ? [viewerId] : [],
+        likedBy: post.likes?.length && viewerId ? [viewerId] : [],
         comments: [],
         commentsCount: post._count.comments,
         shares: post.shares,

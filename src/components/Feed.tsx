@@ -451,8 +451,10 @@ export default function Feed({ authorId, afterComposer }: FeedProps) {
                 </AvatarFallback>
               </Avatar>
             </button>
-            <Button variant="outline" className="h-8 flex-1 justify-start text-xs text-muted-foreground" onClick={() => handleTemplateSelect("custom")}>
-              {isShopOwner ? "Promote your business..." : `Post what you’re looking for, ${user?.firstName}?`}
+            <Button variant="outline" className="h-8 min-w-0 flex-1 justify-start overflow-hidden text-xs text-muted-foreground" onClick={() => handleTemplateSelect("custom")}>
+              <span className="truncate">
+                {isShopOwner ? "Promote your business..." : `Post what you’re looking for, ${user?.firstName}?`}
+              </span>
             </Button>
           </div>
 

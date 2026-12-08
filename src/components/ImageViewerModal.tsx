@@ -15,30 +15,34 @@ interface ImageViewerModalProps {
   onDeleteImage?: (index: number) => void;
 }
 
-export default function ImageViewerModal({
-  isOpen,
+function ImageViewerInner({
   onClose,
   images,
   initialIndex = 0,
   alt = "",
   onDeleteImage,
-}: ImageViewerModalProps) {
-  useModalBack(isOpen, onClose);
-
-  const [currentIndex, setCurrentIndex] = useState(initialIndex);
+}: Omit<ImageViewerModalProps, "isOpen">) {
+  const [currentIndex, setCurrentIndex] = useState(
+    Math.min(Math.max(initialIndex, 0), Math.max(images.length - 1, 0)),
+  );
   const touchStartX = useRef(0);
   const touchEndX = useRef(0);
 
-  useEffect(() => {
-    if (isOpen) setCurrentIndex(initialIndex);
-  }, [isOpen, initialIndex]);
+  const safeIndex = Math.min(currentIndex, Math.max(images.length - 1, 0));
 
   useEffect(() => {
-    if (isOpen) {
-      document.body.style.overflow = "hidden";
-      return () => { document.body.style.overflow = ""; };
-    }
-  }, [isOpen]);
+    document.body.style.overflow = "hidden";
+    const handleWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "ArrowRight") setCurrentIndex((prev) => Math.min(prev + 1, images.length - 1));
+      else if (e.key === "ArrowLeft") setCurrentIndex((prev) => Math.max(prev - 1, 0));
+      else if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", handleWindowKeyDown);
+    return () => {
+      document.body.style.overflow = "";
+      window.removeEventListener("keydown", handleWindowKeyDown);
+    };
+  }, [images.length, onClose]);
 
   const goNext = () => setCurrentIndex((prev) => Math.min(prev + 1, images.length - 1));
   const goPrev = () => setCurrentIndex((prev) => Math.max(prev - 1, 0));
@@ -57,29 +61,24 @@ export default function ImageViewerModal({
     else if (diff < -50) goPrev();
   };
 
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "ArrowRight") goNext();
-    else if (e.key === "ArrowLeft") goPrev();
-    else if (e.key === "Escape") onClose();
-  };
-
-  if (!isOpen || images.length === 0) return null;
-
   return (
     <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Media viewer"
       className="fixed inset-0 z-[100] bg-black/95 flex flex-col items-center justify-center"
-      onKeyDown={handleKeyDown}
-      tabIndex={0}
     >
       <div className="absolute top-4 right-4 z-10 flex gap-3">
         {onDeleteImage && (
           <button
+            type="button"
+            aria-label="Remove media"
             onClick={() => {
-              onDeleteImage(currentIndex);
+              onDeleteImage(safeIndex);
               if (images.length === 1) {
                 onClose();
-              } else if (currentIndex >= images.length - 1) {
-                setCurrentIndex(currentIndex - 1);
+              } else if (safeIndex >= images.length - 1) {
+                setCurrentIndex(safeIndex - 1);
               }
             }}
             className="p-2 bg-red-500/20 hover:bg-red-500/40 rounded-full text-red-500 transition-colors"
@@ -88,6 +87,8 @@ export default function ImageViewerModal({
           </button>
         )}
         <button
+          type="button"
+          aria-label="Close viewer"
           onClick={onClose}
           className="p-2 bg-white/10 hover:bg-white/20 rounded-full text-white transition-colors"
         >
@@ -98,7 +99,7 @@ export default function ImageViewerModal({
       {images.length > 1 && (
         <div className="absolute top-4 left-1/2 -translate-x-1/2 z-10 bg-white/10 px-3 py-1 rounded-full">
           <span className="text-white text-xs font-medium">
-            {currentIndex + 1} / {images.length}
+            {safeIndex + 1} / {images.length}
           </span>
         </div>
       )}
@@ -109,18 +110,18 @@ export default function ImageViewerModal({
         onTouchMove={handleTouchMove}
         onTouchEnd={handleTouchEnd}
       >
-        {isProductVideo(images[currentIndex]) ? (
-          cloudflareStreamPlayerUrl(images[currentIndex]) ? (
+        {isProductVideo(images[safeIndex]) ? (
+          cloudflareStreamPlayerUrl(images[safeIndex]) ? (
             <iframe
-              src={cloudflareStreamPlayerUrl(images[currentIndex])!}
-              title={`Video ${currentIndex + 1}`}
+              src={cloudflareStreamPlayerUrl(images[safeIndex])!}
+              title={`Video ${safeIndex + 1}`}
               allow="accelerometer; gyroscope; autoplay; encrypted-media; picture-in-picture;"
               allowFullScreen
               className="aspect-video max-h-[85vh] w-[min(90vw,1280px)] bg-black"
             />
           ) : (
             <video
-              src={images[currentIndex]}
+              src={images[safeIndex]}
               className="max-h-[85vh] max-w-full object-contain select-none"
               controls
               autoPlay
@@ -129,7 +130,7 @@ export default function ImageViewerModal({
           )
         ) : (
           <ImageWithFallback
-            src={images[currentIndex]}
+            src={images[safeIndex]}
             alt={alt}
             className="max-h-[85vh] max-w-full object-contain select-none"
             draggable={false}
@@ -142,14 +143,40 @@ export default function ImageViewerModal({
           {images.map((_, i) => (
             <button
               key={i}
+              type="button"
+              aria-label={`View item ${i + 1}`}
               onClick={() => setCurrentIndex(i)}
               className={`h-2 rounded-full transition-all ${
-                i === currentIndex ? "bg-white w-5" : "bg-white/30 w-2"
+                i === safeIndex ? "bg-white w-5" : "bg-white/30 w-2"
               }`}
             />
           ))}
         </div>
       )}
     </div>
+  );
+}
+
+export default function ImageViewerModal({
+  isOpen,
+  onClose,
+  images,
+  initialIndex = 0,
+  alt = "",
+  onDeleteImage,
+}: ImageViewerModalProps) {
+  useModalBack(isOpen, onClose);
+
+  if (!isOpen || images.length === 0) return null;
+
+  return (
+    <ImageViewerInner
+      key={`${initialIndex}-${images.join("|")}`}
+      onClose={onClose}
+      images={images}
+      initialIndex={initialIndex}
+      alt={alt}
+      onDeleteImage={onDeleteImage}
+    />
   );
 }

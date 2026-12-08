@@ -153,23 +153,23 @@ function EditPostForm({
         </div>
       </div>
 
-      <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border p-3">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border p-3">
         <Button
           type="button"
           variant="ghost"
           size="sm"
           onClick={handleAddMedia}
           disabled={uploading || saving}
-          className="text-muted-foreground"
+          className="px-2 text-muted-foreground"
         >
           {uploading ? (
             <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />
           ) : (
             <ImageIcon className="mr-1.5 h-4 w-4" />
           )}
-          Add Photo/Video
+          Add media
         </Button>
-        <div className="flex items-center gap-2">
+        <div className="ml-auto flex items-center gap-2">
           <Button
             type="button"
             variant="outline"
