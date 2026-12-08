@@ -3,6 +3,7 @@ import { prisma } from "@/lib/prisma";
 import { getSessionUser } from "@/lib/session";
 import { invalidateCache } from "@/lib/cache";
 import { createNotification } from "@/lib/notifications";
+import { fairRating } from "@/lib/rating";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -26,10 +27,17 @@ export async function GET(request: NextRequest) {
         orderBy: { createdAt: "desc" },
         skip: (page - 1) * limit,
         take: limit,
-        include: { customer: { select: { id: true, firstName: true, lastName: true, avatarUrl: true } } },
+        include: {
+          customer: { select: { id: true, firstName: true, lastName: true, avatarUrl: true } },
+          // The shop needs to know which product was rated so it can look it up
+          // and restock it if needed.
+          product: { select: { id: true, name: true } },
+        },
       }),
       prisma.review.count({ where }),
-      shopId ? prisma.review.aggregate({ where: { shopId }, _avg: { rating: true } }) : Promise.resolve(null),
+      shopId
+        ? prisma.review.aggregate({ where: { shopId }, _sum: { rating: true }, _count: { _all: true } })
+        : Promise.resolve(null),
     ]);
 
     return NextResponse.json({
@@ -40,13 +48,14 @@ export async function GET(request: NextRequest) {
         customerAvatar: review.customer.avatarUrl || undefined,
         shopId: review.shopId,
         productId: review.productId,
+        productName: review.product?.name ?? undefined,
         orderId: review.orderId,
         rating: review.rating,
         comment: review.comment,
         createdAt: review.createdAt,
       })),
       total,
-      avgRating: aggregate?._avg.rating ? Math.round(aggregate._avg.rating * 10) / 10 : 0,
+      avgRating: aggregate ? fairRating(Number(aggregate._sum.rating ?? 0), aggregate._count._all) : 0,
       page,
       totalPages: Math.ceil(total / limit),
     });
@@ -106,17 +115,26 @@ export async function POST(request: NextRequest) {
           comment: typeof comment === "string" ? comment.trim() : null,
         },
       });
-      const shopAggregate = await tx.review.aggregate({ where: { shopId: order.shopId }, _avg: { rating: true }, _count: { _all: true } });
+      const shopAggregate = await tx.review.aggregate({ where: { shopId: order.shopId }, _sum: { rating: true }, _count: { _all: true } });
       await tx.shop.update({
         where: { id: order.shopId },
-        data: { totalReviews: shopAggregate._count._all, rating: shopAggregate._avg.rating ?? 0 },
+        data: {
+          totalReviews: shopAggregate._count._all,
+          rating: fairRating(Number(shopAggregate._sum.rating ?? 0), shopAggregate._count._all),
+        },
       });
 
+      // A review belongs to the order; the product only gets the stars when the
+      // order was for that one product, otherwise the star count would be
+      // attributed to a product the customer never singled out.
       if (typeof productId === "string") {
-        const productAggregate = await tx.review.aggregate({ where: { productId }, _avg: { rating: true }, _count: { _all: true } });
+        const productAggregate = await tx.review.aggregate({ where: { productId }, _sum: { rating: true }, _count: { _all: true } });
         await tx.product.update({
           where: { id: productId },
-          data: { rating: productAggregate._avg.rating ?? 5, reviews: productAggregate._count._all },
+          data: {
+            rating: fairRating(Number(productAggregate._sum.rating ?? 0), productAggregate._count._all),
+            reviews: productAggregate._count._all,
+          },
         });
       }
       return { review, shopId: order.shopId };

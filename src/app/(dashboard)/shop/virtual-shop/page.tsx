@@ -197,7 +197,6 @@ export default function VirtualShopPage() {
                         <h3 className="font-medium text-xs truncate mb-1">{product.name}</h3>
                         <div className="flex items-center gap-1 mb-1">
                           <span className="text-sm font-bold">K{product.price.toLocaleString()}</span>
-                          {product.originalPrice && <span className="text-[9px] text-muted-foreground line-through">K{product.originalPrice.toLocaleString()}</span>}
                         </div>
                         <div className="flex items-center justify-between text-[10px] text-muted-foreground">
                           <div className="flex items-center gap-0.5"><Star className="h-2.5 w-2.5 text-yellow-400 fill-yellow-400" />{product.rating}</div>

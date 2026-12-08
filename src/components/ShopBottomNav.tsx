@@ -6,6 +6,7 @@ import Link from "next/link";
 import { Home, Package, ShoppingBag, Store, MessageSquare } from "lucide-react";
 import { useAuthStore } from "@/store/authStore";
 import { useNotificationStore } from "@/store/notificationStore";
+import { useChatStore } from "@/store/chatStore";
 import { useNavScrollVisibility } from "@/hooks/useNavScrollVisibility";
 import { cn } from "@/lib/utils";
 import { normalizeOrderStatus } from "@/lib/orderStatus";
@@ -24,7 +25,8 @@ export default function ShopBottomNav() {
   const pathname = usePathname();
   const { user } = useAuthStore();
   const setUnreadCount = useNotificationStore((s) => s.setUnreadCount);
-  const [chatUnread, setChatUnread] = useState(0);
+  const chatUnread = useChatStore((s) => s.totalUnread);
+  const setChatUnread = useChatStore((s) => s.setTotalUnread);
   const [orderCount, setOrderCount] = useState(0);
   const navVisible = useNavScrollVisibility();
 
@@ -40,8 +42,8 @@ export default function ShopBottomNav() {
           fetch(`/api/orders?shopId=${user.id}`).then((r) => (r.ok ? r.json() : null)).catch(() => null),
         ]);
         if (notifRes?.unreadCount !== undefined) setUnreadCount(notifRes.unreadCount);
-        if (chatRes) {
-          setChatUnread(chatRes.totalUnread || 0);
+        if (chatRes?.totalUnread !== undefined) {
+          setChatUnread(chatRes.totalUnread);
         }
         if (ordersRes?.orders) {
           setOrderCount(ordersRes.orders.filter((o: { status: string }) => !["delivered", "completed", "cancelled"].includes(normalizeOrderStatus(o.status))).length);
@@ -61,26 +63,7 @@ export default function ShopBottomNav() {
       clearInterval(iv);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [user?.id, setUnreadCount]);
-
-  // Real-time updates via socket custom events
-  useEffect(() => {
-    const handleCountUpdate = (e: Event) => {
-      const detail = (e as CustomEvent).detail;
-      if (detail?.totalUnread !== undefined) {
-        setChatUnread(detail.totalUnread);
-      }
-    };
-    const handleIncrement = () => {
-      setChatUnread((prev) => prev + 1);
-    };
-    window.addEventListener("chat-unread-update", handleCountUpdate);
-    window.addEventListener("chat-unread-increment", handleIncrement);
-    return () => {
-      window.removeEventListener("chat-unread-update", handleCountUpdate);
-      window.removeEventListener("chat-unread-increment", handleIncrement);
-    };
-  }, []);
+  }, [user?.id, setUnreadCount, setChatUnread]);
 
   const getActiveId = () => {
     if (pathname === "/shop/feed") return "home";

@@ -209,6 +209,8 @@ export interface ProductData {
   name: string;
   description: string;
   price: number;
+  /** What the shop paid for the item. Private: used for profit, never shown as a discount. */
+  costPrice?: number;
   originalPrice?: number;
   discount?: number;
   images: string[];
@@ -286,6 +288,9 @@ export interface ShopData {
   description: string;
   ownerId: string | { id: string; firstName: string; lastName: string; email: string; avatar?: string };
   locationId?: string;
+  physicalAddress?: string | null;
+  /** Exact shop pin, used for pickup maps and Google Maps directions. */
+  coordinates?: { lat: number; lng: number };
   status: "pending" | "verified" | "rejected";
   contact: { phone: string; email: string; whatsapp?: string };
   hours: Record<string, { open: string; close: string; closed: boolean }>;
@@ -889,7 +894,13 @@ export interface AnalyticsData {
     totalProducts: number;
     totalViews: number;
     totalOrders: number;
+    /** Orders where the goods changed hands (delivered or completed). */
+    totalSales: number;
     totalRevenue: number;
+    /** Revenue minus the cost price of what sold. */
+    totalProfit: number;
+    /** Money currently tied up in stock on the shelves. */
+    capital: number;
     avgOrderValue: number;
     conversionRate: number;
     totalStock: number;

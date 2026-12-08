@@ -30,15 +30,17 @@ const SORT_COLUMNS: Record<string, string> = {
 };
 
 function serializeProduct(product: ProductWithShop) {
-  const { shop, imagesUrl, price, originalPrice, discount, rating, ...fields } = product;
+  const { shop, imagesUrl, price, costPrice, originalPrice, discount, rating, ...fields } = product;
   return {
     ...fields,
     id: product.id,
     price: Number(price),
+    costPrice: costPrice === null ? undefined : Number(costPrice),
     originalPrice: originalPrice === null ? undefined : Number(originalPrice),
     discount: discount === null ? undefined : Number(discount),
     images: imagesUrl,
-    rating: rating === null ? 5 : Number(rating),
+    // No reviews yet means no rating; inventing a 5 would fake a reputation.
+    rating: rating === null ? 0 : Number(rating),
     shopId: {
       id: shop.id,
       name: shop.name,
@@ -97,7 +99,17 @@ export async function GET(request: NextRequest) {
       filters.push(Prisma.sql`p."shop_id" IN (SELECT s."id" FROM "shops" s WHERE s."location_id" = ${location.id}::uuid)`);
     }
 
-    if (searchParams.get("onSale") === "true") filters.push(Prisma.sql`p."original_price" > p."price"`);
+    // A product is on sale only while a promotion post prices it below its
+    // normal price — the product row itself never carries a discount.
+    if (searchParams.get("onSale") === "true") {
+      filters.push(Prisma.sql`EXISTS (
+        SELECT 1 FROM "feed_posts" fp
+        WHERE fp."related_product_id" = p."id"
+          AND fp."is_promotion" = true
+          AND (fp."product_snapshot"->>'price')::numeric > 0
+          AND (fp."product_snapshot"->>'originalPrice')::numeric > (fp."product_snapshot"->>'price')::numeric
+      )`);
+    }
     if (searchParams.get("hasMedia") === "true") {
       filters.push(Prisma.sql`EXISTS (SELECT 1 FROM unnest(p."images_url") AS media(url) WHERE btrim(media.url) <> '')`);
     } else if (searchParams.get("hasImage") === "true") {
@@ -180,8 +192,9 @@ export async function POST(request: NextRequest) {
         name: body.name.trim(),
         description: body.description,
         price: Number(body.price),
-        originalPrice: body.originalPrice === undefined || body.originalPrice === null ? undefined : Number(body.originalPrice),
-        discount: body.discount === undefined || body.discount === null ? undefined : Number(body.discount),
+        costPrice: body.costPrice === undefined || body.costPrice === null ? undefined : Number(body.costPrice),
+        // Discounts are not part of a product: they only exist while a promotion
+        // post is running, so the product form never writes them.
         imagesUrl: images,
         category: body.category.trim(),
         stock: Number.isInteger(Number(body.stock)) && Number(body.stock) >= 0 ? Number(body.stock) : 0,
@@ -222,11 +235,19 @@ export async function PUT(request: NextRequest) {
     for (const field of ["name", "description", "category", "brand", "color"] as const) {
       if (typeof body[field] === "string") data[field] = body[field];
     }
-    for (const field of ["price", "originalPrice", "discount"] as const) {
+    for (const field of ["price", "costPrice"] as const) {
       if (body[field] === null && field !== "price") data[field] = null;
       else if (body[field] !== undefined && Number.isFinite(Number(body[field])) && Number(body[field]) >= 0) data[field] = Number(body[field]);
     }
-    if (body.stock !== undefined && Number.isInteger(Number(body.stock)) && Number(body.stock) >= 0) data.stock = Number(body.stock);
+    // A top-up adjusts the shelf count atomically, so two restocks of the same
+    // product that overlap cannot overwrite each other.
+    const stockDelta = Number(body.stockDelta);
+    if (body.stockDelta !== undefined && Number.isInteger(stockDelta) && stockDelta > 0 && data.stock === undefined) {
+      data.stock = { increment: stockDelta };
+      data.isAvailable = true;
+    } else if (body.stock !== undefined && Number.isInteger(Number(body.stock)) && Number(body.stock) >= 0) {
+      data.stock = Number(body.stock);
+    }
     if (typeof body.isAvailable === "boolean") data.isAvailable = body.isAvailable;
     if (Array.isArray(body.images)) data.imagesUrl = body.images.filter((image: unknown): image is string => typeof image === "string");
     if (Array.isArray(body.tags)) data.tags = body.tags.filter((tag: unknown): tag is string => typeof tag === "string");

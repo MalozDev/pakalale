@@ -76,19 +76,6 @@ export function productImage(product: Pick<ProductData, "images">) {
   return productImages(product)[0];
 }
 
-/**
- * Percent off, or 0 when there is no real saving. Stored `discount` values can
- * be stale or negative (e.g. originalPrice below price), so prices win.
- */
-export function productDiscount(product: Pick<ProductData, "price" | "originalPrice" | "discount">) {
-  if (product.originalPrice) {
-    return product.originalPrice > product.price
-      ? Math.round(((product.originalPrice - product.price) / product.originalPrice) * 100)
-      : 0;
-  }
-  return product.discount && product.discount > 0 ? product.discount : 0;
-}
-
 export function productShopName(product: Pick<ProductData, "shopId">) {
   return typeof product.shopId === "object" && product.shopId ? product.shopId.name : "";
 }

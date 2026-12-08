@@ -4,10 +4,12 @@ import { useState, useEffect, useRef } from "react";
 import { useModalBack } from "@/hooks/useModalBack";
 import { ShoppingBag, Star, Package, Store, Maximize2, X } from "lucide-react";
 import { Dialog, DialogContent } from "@/components/ui/dialog";
+import { useAuthStore } from "@/store/authStore";
+import ProductReviewsDialog from "@/components/ProductReviewsDialog";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
-import { cloudflareStreamPlayerUrl, isProductVideo, productDiscount } from "@/lib/product";
+import { cloudflareStreamPlayerUrl, isProductVideo } from "@/lib/product";
 import MarketplaceImage from "@/components/MarketplaceImage";
 import ImageViewerModal from "@/components/ImageViewerModal";
 import { productPlaceholder } from "@/lib/placeholders";
@@ -41,6 +43,9 @@ export default function ProductDetailModal({
 
   const [imageIndex, setImageIndex] = useState(0);
   const [viewerOpen, setViewerOpen] = useState(false);
+  const [reviewsOpen, setReviewsOpen] = useState(false);
+  const role = useAuthStore((state) => state.user?.role);
+  const profileBase = role === "shop_owner" ? "/shop/profile" : "/customer/profile";
   const touchStart = useRef<{ x: number; y: number } | null>(null);
   const swipedRef = useRef(false);
 
@@ -87,8 +92,6 @@ export default function ProductDetailModal({
     if (dx < 0) nextImage();
     else prevImage();
   };
-
-  const discount = productDiscount(product);
 
   return (
     <>
@@ -164,14 +167,6 @@ export default function ProductDetailModal({
             </>
           )}
 
-          {/* Discount badge */}
-          {discount > 0 && (
-            <div className="absolute top-3 left-3 z-10">
-              <Badge className="bg-rose-500 text-white text-[10px] px-1.5 h-5 border-0">
-                -{discount}%
-              </Badge>
-            </div>
-          )}
           <button
             type="button"
             onClick={() => setViewerOpen(true)}
@@ -196,20 +191,20 @@ export default function ProductDetailModal({
           {/* Price */}
           <div className="flex items-baseline gap-2">
             <span className="text-2xl font-bold text-brand">K{product.price.toLocaleString()}</span>
-            {product.originalPrice && (
-              <span className="text-sm text-muted-foreground line-through">
-                K{product.originalPrice.toLocaleString()}
-              </span>
-            )}
           </div>
 
           {/* Rating + reviews + stock */}
           <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
-            <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setReviewsOpen(true)}
+              className="flex items-center gap-1 hover:text-brand"
+              aria-label={`See the ${product.reviews} reviews for ${product.name}`}
+            >
               <Star className="h-3.5 w-3.5 text-yellow-400 fill-yellow-400" />
-              <span className="font-medium">{product.rating}</span>
-              <span>({product.reviews} reviews)</span>
-            </div>
+              <span className="font-medium">{product.reviews > 0 ? product.rating : "New"}</span>
+              <span>({product.reviews} {product.reviews === 1 ? "review" : "reviews"})</span>
+            </button>
             <div className="flex items-center gap-1">
               <Package className="h-3.5 w-3.5" />
               <span>{product.stock > 0 ? `${product.stock} in stock` : "Out of stock"}</span>
@@ -270,6 +265,13 @@ export default function ProductDetailModal({
       images={images}
       initialIndex={imageIndexInRange}
       alt={product.name}
+    />
+    <ProductReviewsDialog
+      productId={product.id}
+      productName={product.name}
+      open={reviewsOpen}
+      onOpenChange={setReviewsOpen}
+      profileBase={profileBase}
     />
     </>
   );

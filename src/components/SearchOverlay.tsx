@@ -389,8 +389,7 @@ export default function SearchOverlay({ isOpen, onClose }: SearchOverlayProps) {
                                 </div>
                                 <div className="flex items-center gap-2 mt-1">
                                   <span className="text-sm font-bold text-brand">K{product.price.toLocaleString()}</span>
-                                  {product.originalPrice && <span className="text-[10px] text-muted-foreground line-through">K{product.originalPrice.toLocaleString()}</span>}
-                                  {product.discount && product.discount > 0 && <Badge className="text-[8px] h-3.5 px-1 bg-rose-500/10 text-rose-400 border-0">-{product.discount}%</Badge>}
+
                                 </div>
                                 <div className="flex items-center gap-2 mt-0.5 text-[10px] text-muted-foreground">
                                   <div className="flex items-center gap-0.5"><Star className="h-2.5 w-2.5 text-yellow-400 fill-yellow-400" /><span>{product.rating}</span></div>

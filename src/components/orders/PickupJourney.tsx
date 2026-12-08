@@ -2,8 +2,10 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  CheckCircle2,
   Clock3,
   ExternalLink,
+  Footprints,
   Loader2,
   MapPin,
   Navigation,
@@ -12,12 +14,20 @@ import {
 } from "lucide-react";
 import toast from "react-hot-toast";
 import { Button } from "@/components/ui/button";
+import PickupMap from "@/components/orders/PickupMap";
+
+interface PickupShop {
+  name: string;
+  locationId?: string;
+  physicalAddress?: string | null;
+  coordinates?: { lat?: number; lng?: number };
+}
 
 interface PickupJourneyProps {
   orderId: string;
   role: "customer" | "shop";
   status: string;
-  shop: { name: string; locationId?: string; coordinates?: { lat?: number; lng?: number } };
+  shop: PickupShop;
   customerLocation?: { lat: number; lng: number; updatedAt?: string };
   customerDistanceKm?: number;
   customerSpeedKmh?: number | null;
@@ -25,39 +35,41 @@ interface PickupJourneyProps {
   onShared?: () => void | Promise<void>;
 }
 
-function hasShopCoordinates(shop: PickupJourneyProps["shop"]) {
-  return typeof shop.coordinates?.lat === "number" && typeof shop.coordinates?.lng === "number";
-}
-
-function shopMapsUrl(shop: PickupJourneyProps["shop"]) {
-  const query = hasShopCoordinates(shop)
-    ? `${shop.coordinates!.lat},${shop.coordinates!.lng}`
-    : [shop.name, shop.locationId].filter(Boolean).join(" ");
-  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query || "shop")}`;
+function shopPoint(shop: PickupShop) {
+  if (typeof shop.coordinates?.lat !== "number" || typeof shop.coordinates?.lng !== "number") return null;
+  return { lat: shop.coordinates.lat, lng: shop.coordinates.lng };
 }
 
 function directionsUrl(
-  shop: PickupJourneyProps["shop"],
+  shop: PickupShop,
   customer: { lat: number; lng: number },
   role: PickupJourneyProps["role"]
 ) {
   const params = new URLSearchParams({ api: "1" });
+  const point = shopPoint(shop);
   if (role === "shop") {
     params.set("destination", `${customer.lat},${customer.lng}`);
-    if (hasShopCoordinates(shop)) {
-      params.set("origin", `${shop.coordinates!.lat},${shop.coordinates!.lng}`);
-    }
+    if (point) params.set("origin", `${point.lat},${point.lng}`);
   } else {
     params.set("origin", `${customer.lat},${customer.lng}`);
     params.set(
       "destination",
-      hasShopCoordinates(shop)
-        ? `${shop.coordinates!.lat},${shop.coordinates!.lng}`
-        : [shop.name, shop.locationId].filter(Boolean).join(" ")
+      point
+        ? `${point.lat},${point.lng}`
+        : shop.physicalAddress?.trim() || [shop.name, shop.locationId].filter(Boolean).join(" ")
     );
   }
   params.set("travelmode", "driving");
   return `https://www.google.com/maps/dir/?${params.toString()}`;
+}
+
+/** Navigation from the customer's current position to the shop pin. */
+function shopNavigationUrl(shop: PickupShop) {
+  const point = shopPoint(shop);
+  const destination = point
+    ? `${point.lat},${point.lng}`
+    : shop.physicalAddress?.trim() || [shop.name, shop.locationId].filter(Boolean).join(" ");
+  return `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(destination)}&travelmode=driving`;
 }
 
 function formatDistance(distanceKm: number) {
@@ -89,6 +101,7 @@ export default function PickupJourney({
   const [now, setNow] = useState(0);
   const watchId = useRef<number | null>(null);
   const lastSent = useRef(0);
+  const point = shopPoint(shop);
 
   const clearWatch = useCallback(() => {
     if (watchId.current !== null) {
@@ -123,6 +136,36 @@ export default function PickupJourney({
     [onShared, orderId]
   );
 
+  const startSharing = useCallback(() => {
+    if (!("geolocation" in navigator)) {
+      toast.error("This device cannot share its location");
+      return;
+    }
+    if (watchId.current !== null) return;
+    setSharing(true);
+    watchId.current = navigator.geolocation.watchPosition(
+      async (position) => {
+        if (Date.now() - lastSent.current < 20_000) return;
+        lastSent.current = Date.now();
+        try {
+          await share(position.coords.latitude, position.coords.longitude, position.coords.accuracy);
+        } catch (cause) {
+          toast.error(cause instanceof Error ? cause.message : "Could not share your location");
+          clearWatch();
+        }
+      },
+      (cause) => {
+        toast.error(
+          cause.code === cause.PERMISSION_DENIED
+            ? "Location permission was blocked. Allow it in your browser settings."
+            : "Could not read your location. Make sure GPS is on."
+        );
+        clearWatch();
+      },
+      { enableHighAccuracy: true, maximumAge: 10_000, timeout: 20_000 }
+    );
+  }, [clearWatch, share]);
+
   const stopSharing = async () => {
     clearWatch();
     setSaving(true);
@@ -142,36 +185,43 @@ export default function PickupJourney({
     }
   };
 
-  const startSharing = () => {
-    if (!("geolocation" in navigator)) {
-      toast.error("This device cannot share its location");
-      return;
+  const setStatus = useCallback(
+    async (next: "en_route" | "arrived") => {
+      const response = await fetch("/api/orders", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: orderId, status: next }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "Could not update this order");
+      await onShared?.();
+      return data;
+    },
+    [onShared, orderId]
+  );
+
+  // Opening Google Maps is the real "I have started off": it begins sharing and
+  // flips the order to en_route so the shop can see the trip has started.
+  const startOff = useCallback(() => {
+    startSharing();
+    if (status === "approved") {
+      void setStatus("en_route").catch(() => {
+        toast.error("Could not tell the shop you started off. They can still see you arriving.");
+      });
     }
-    setSharing(true);
-    watchId.current = navigator.geolocation.watchPosition(
-      async (position) => {
-        if (Date.now() - lastSent.current < 20_000) return;
-        lastSent.current = Date.now();
-        setSaving(true);
-        try {
-          await share(position.coords.latitude, position.coords.longitude, position.coords.accuracy);
-        } catch (cause) {
-          toast.error(cause instanceof Error ? cause.message : "Could not share your location");
-          clearWatch();
-        } finally {
-          setSaving(false);
-        }
-      },
-      (cause) => {
-        toast.error(
-          cause.code === cause.PERMISSION_DENIED
-            ? "Location permission was blocked. Allow it in your browser settings."
-            : "Could not read your location. Make sure GPS is on."
-        );
-        clearWatch();
-      },
-      { enableHighAccuracy: true, maximumAge: 10_000, timeout: 20_000 }
-    );
+  }, [setStatus, startSharing, status]);
+
+  const markArrived = async () => {
+    setSaving(true);
+    try {
+      if (status === "approved") await setStatus("en_route");
+      await setStatus("arrived");
+      toast.success("The shop has been told you have arrived.", { id: "pickup-arrived" });
+    } catch (cause) {
+      toast.error(cause instanceof Error ? cause.message : "Could not mark you as arrived");
+    } finally {
+      setSaving(false);
+    }
   };
 
   const locationAgeSeconds = customerLocation?.updatedAt
@@ -192,16 +242,27 @@ export default function PickupJourney({
       ? "Stopped"
       : `${Math.round(customerSpeedKmh)} km/h`;
 
+  const canShare = ["approved", "en_route", "arrived"].includes(status);
+  const customerPin = role === "customer" && customerLocation
+    ? { lat: customerLocation.lat, lng: customerLocation.lng }
+    : undefined;
+
+  const customerStatus = status === "arrived"
+    ? "Customer has arrived at your shop"
+    : status === "en_route"
+      ? "Customer has started off"
+      : "Customer has not started off yet";
+
   return (
     <section
-      aria-label="Live pickup proximity"
+      aria-label="Pickup proximity"
       className="overflow-hidden rounded-2xl border border-brand/15 bg-gradient-to-br from-brand/[0.04] via-card to-primary/[0.06]"
     >
       <div className="flex items-start justify-between gap-3 border-b border-border/70 px-4 py-3">
         <div>
           <p className="flex items-center gap-2 text-sm font-bold">
             <Navigation className="h-4 w-4 text-brand" />
-            Pickup proximity
+            {role === "customer" ? "Pickup trip" : "Customer pickup"}
           </p>
           <p className="mt-0.5 text-[11px] text-muted-foreground">
             {role === "customer" ? `Your distance to ${shop.name}` : "Distance from your shop to the customer"}
@@ -223,6 +284,36 @@ export default function PickupJourney({
       </div>
 
       <div className="p-4">
+        {role === "shop" && (
+          <p
+            className={`mb-3 flex items-center gap-2 rounded-lg px-3 py-2 text-xs font-semibold ${
+              status === "arrived"
+                ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                : status === "en_route"
+                  ? "bg-amber-500/10 text-amber-700 dark:text-amber-400"
+                  : "bg-muted text-muted-foreground"
+            }`}
+          >
+            {status === "arrived" ? (
+              <CheckCircle2 className="h-3.5 w-3.5" />
+            ) : status === "en_route" ? (
+              <Footprints className="h-3.5 w-3.5" />
+            ) : (
+              <Clock3 className="h-3.5 w-3.5" />
+            )}
+            {customerStatus}
+          </p>
+        )}
+
+        {/* The customer gets the snapshot map; the shop follows on Google Maps. */}
+        {role === "customer" && point && (
+          <PickupMap
+            shop={{ ...point, name: shop.name }}
+            customer={customerPin}
+            className="mb-3"
+          />
+        )}
+
         {canShowDistance ? (
           <>
             <div className="grid grid-cols-[auto_1fr_auto] items-center gap-3">
@@ -277,10 +368,10 @@ export default function PickupJourney({
             </p>
             <p className="mx-auto mt-1 max-w-sm text-[11px] leading-relaxed text-muted-foreground">
               {customerLocation
-                ? "The latest customer location is shared, but this shop has no map coordinates to calculate the distance."
+                ? "The latest customer location is shared, but this shop has not pinned its exact map location yet."
                 : role === "customer"
-                  ? "Share your location when you are ready. The shop will see your approximate distance in real time."
-                  : "The customer can choose to share their location from their order. Their position is only visible to this shop and them."}
+                  ? "Open the map below and your location starts sharing so the shop knows when you arrive."
+                  : "The customer shares their location when they start following your shop on Google Maps."}
             </p>
           </div>
         )}
@@ -288,39 +379,41 @@ export default function PickupJourney({
         <div className="mt-3 flex flex-wrap justify-center gap-2">
           {role === "customer" ? (
             <>
-              {status === "approved" && (
+              <a
+                href={shopNavigationUrl(shop)}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={startOff}
+                className="inline-flex h-9 items-center gap-1.5 rounded-full bg-primary px-3.5 text-xs font-semibold text-primary-foreground hover:bg-primary/90"
+              >
+                <Navigation className="h-3.5 w-3.5" /> Follow shop on Google Maps
+                <ExternalLink className="h-3 w-3" />
+              </a>
+              {status !== "arrived" && (
                 <Button
                   type="button"
                   size="sm"
-                  variant={sharing ? "default" : "outline"}
+                  variant="outline"
                   className="h-9 rounded-full"
-                  onClick={() => void (sharing ? stopSharing() : startSharing())}
+                  onClick={() => void markArrived()}
                   disabled={saving}
                 >
-                  {saving ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Navigation className="mr-1.5 h-3.5 w-3.5" />}
-                  {sharing ? "Stop sharing" : "Share live location"}
+                  {saving ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="mr-1.5 h-3.5 w-3.5" />}
+                  I&apos;ve arrived
                 </Button>
               )}
-              {customerLocation && (
-                <a
-                  href={directionsUrl(shop, customerLocation, role)}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex h-9 items-center gap-1.5 rounded-full border border-border bg-background px-3 text-xs font-semibold text-brand hover:bg-muted"
+              {sharing && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-9 rounded-full text-xs"
+                  onClick={() => void stopSharing()}
+                  disabled={saving}
                 >
-                  <Navigation className="h-3.5 w-3.5" /> Directions to shop
-                  <ExternalLink className="h-3 w-3" />
-                </a>
+                  Stop sharing location
+                </Button>
               )}
-              <a
-                href={shopMapsUrl(shop)}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex h-9 items-center gap-1.5 rounded-full border border-border bg-background px-3 text-xs font-semibold text-brand hover:bg-muted"
-              >
-                <MapPin className="h-3.5 w-3.5" /> Shop pin
-                <ExternalLink className="h-3 w-3" />
-              </a>
             </>
           ) : customerLocation ? (
             <a
@@ -335,9 +428,10 @@ export default function PickupJourney({
           ) : null}
         </div>
 
-        {role === "customer" && status === "approved" && (
+        {role === "customer" && canShare && (
           <p className="mt-3 text-center text-[10px] leading-relaxed text-muted-foreground">
-            Sharing is optional. Only you and the shop can see this order&apos;s location, and you can stop at any time.
+            Tapping the Google Maps button starts sharing your live location with the shop. Only you and the shop can
+            see it, and you can stop at any time.
           </p>
         )}
       </div>

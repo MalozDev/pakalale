@@ -3,6 +3,7 @@
 import { useState, useRef, useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { Heart, MessageSquare, Share, ShoppingBag, ShoppingCart, MapPin, Clock, CheckCircle, Phone, Loader2 } from "lucide-react";
+import toast from "react-hot-toast";
 import { toastAddedToCart, toastProductUnavailable } from "@/lib/toast";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -92,7 +93,32 @@ export default function FeedPost({
   }, []);
 
   const isLiked = currentUserId ? (post.likedBy || []).includes(currentUserId) : false;
-  const hasPromotionPricing = post.isPromotion || post.postType === "promotion";
+  const [promotionEnded, setPromotionEnded] = useState(false);
+  const [endingPromotion, setEndingPromotion] = useState(false);
+  // Promotion pricing lives on the post, so ending the promotion puts the post
+  // (and checkout, which reads the same post) back to the normal price.
+  const hasPromotionPricing = !promotionEnded && (post.isPromotion || post.postType === "promotion");
+  const ownsPost = Boolean(currentUserId && post.author?.id === currentUserId);
+
+  const handleEndPromotion = async () => {
+    if (!window.confirm("End this promotion and go back to your normal price?")) return;
+    setEndingPromotion(true);
+    try {
+      const response = await fetch("/api/feed", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: post.id, action: "end_promotion" }),
+      });
+      const data = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(data?.error || "Couldn't end the promotion");
+      setPromotionEnded(true);
+      toast.success("Promotion ended — the product is back at its normal price");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Couldn't end the promotion");
+    } finally {
+      setEndingPromotion(false);
+    }
+  };
 
   const handleLike = () => {
     setLikeAnimating(true);
@@ -259,6 +285,17 @@ export default function FeedPost({
                     </Badge>
                   )}
                 </div>
+                {ownsPost && hasPromotionPricing && (
+                  <button
+                    type="button"
+                    onClick={handleEndPromotion}
+                    disabled={endingPromotion}
+                    className="mt-1 inline-flex items-center gap-1 text-[10px] font-medium text-muted-foreground underline-offset-2 hover:text-destructive hover:underline disabled:opacity-60"
+                  >
+                    {endingPromotion && <Loader2 className="h-3 w-3 animate-spin" />}
+                    End promotion
+                  </button>
+                )}
               </div>
               {saveableProduct && currentUserRole !== "shop_owner" && (
                 <button

@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react";
 import { io, Socket } from "socket.io-client";
 import toast from "react-hot-toast";
 import { useNotificationStore } from "@/store/notificationStore";
+import { useChatStore } from "@/store/chatStore";
 import { useOnlineStore } from "@/store/onlineStore";
 import { useTypingStore } from "@/store/typingStore";
 
@@ -17,6 +18,8 @@ const SOCKET_URL = typeof window !== "undefined" ? window.location.origin : "";
 export function useGlobalSocket(userId?: string) {
   const socketRef = useRef<Socket | null>(null);
   const setUnreadCount = useNotificationStore((s) => s.setUnreadCount);
+  const setChatUnread = useChatStore((s) => s.setTotalUnread);
+  const incrementChatUnread = useChatStore((s) => s.incrementUnread);
   const setOnlineUsers = useOnlineStore((s) => s.setOnlineUsers);
   const addOnlineUser = useOnlineStore((s) => s.addUser);
   const removeOnlineUser = useOnlineStore((s) => s.removeUser);
@@ -58,14 +61,11 @@ export function useGlobalSocket(userId?: string) {
     });
 
     // ── Real-time chat unread count ──
-    // When a new message arrives for a chat the user is NOT actively viewing,
-    // the chat page will handle it. But we can listen for a count event.
-    socket.on("new_message_count", (data: { userId: string; totalUnread: number }) => {
-      if (data.userId === userId) {
-        // Update via custom event that BottomNav listens to
-        window.dispatchEvent(
-          new CustomEvent("chat-unread-update", { detail: { totalUnread: data.totalUnread } })
-        );
+    // The chat API sends the recipient's authoritative unread total after every
+    // delivered message and every read, so every nav badge can share one store.
+    socket.on("new_message_count", (data: { userId: string; totalUnread?: number }) => {
+      if (data.userId === userId && typeof data.totalUnread === "number") {
+        setChatUnread(data.totalUnread);
       }
     });
 
@@ -93,15 +93,43 @@ export function useGlobalSocket(userId?: string) {
       clearTyping(data.chatId, data.userId);
     });
 
-    // ── Broadcast message received ──
-    // The server broadcasts "new_message" to all users in the chat room.
-    // If the user is NOT in that chat, they need their unread count bumped.
-    socket.on("new_message", (msg: { chatId: string; senderId: string }) => {
-      if (msg.senderId !== userId) {
-        // Bump chat unread count for BottomNav
-        window.dispatchEvent(new CustomEvent("chat-unread-increment"));
+    // ── New chat message ──
+    // Bump the badge and pop a short toast, the same way order updates pop. A
+    // message for the conversation already on screen is left to the chat page.
+    socket.on(
+      "new_message",
+      (msg: {
+        chatId: string;
+        senderId: string;
+        senderName?: string;
+        content?: string;
+        type?: string;
+        id?: string;
+      }) => {
+        if (msg.senderId === userId) return;
+        const viewingChat = new URLSearchParams(window.location.search).get("chatId") === msg.chatId;
+        if (viewingChat) return;
+
+        incrementChatUnread();
+        // The chat list (when nothing is open) refreshes itself on this event.
+        window.dispatchEvent(new CustomEvent("chat-message-received", { detail: msg }));
+
+        const body =
+          msg.type === "image"
+            ? "📷 Photo"
+            : msg.type === "voice"
+              ? "🎤 Voice message"
+              : msg.type === "file"
+                ? "📎 File"
+                : (msg.content || "New message").slice(0, 80);
+        const preview = msg.senderName ? `${msg.senderName}: ${body}` : body;
+        toast.success(preview, {
+          id: `chat-message-${msg.chatId}`,
+          duration: 6000,
+          icon: "💬",
+        });
       }
-    });
+    );
 
     socket.on(
       "order_status_changed",
@@ -147,5 +175,15 @@ export function useGlobalSocket(userId?: string) {
       socket.disconnect();
       socketRef.current = null;
     };
-  }, [userId, setUnreadCount, setOnlineUsers, addOnlineUser, removeOnlineUser, setTyping, clearTyping]);
+  }, [
+    userId,
+    setUnreadCount,
+    setChatUnread,
+    incrementChatUnread,
+    setOnlineUsers,
+    addOnlineUser,
+    removeOnlineUser,
+    setTyping,
+    clearTyping,
+  ]);
 }

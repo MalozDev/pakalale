@@ -103,7 +103,7 @@ export default function ContactModal({
                 {[...Array(5)].map((_, i) => (
                   <Star
                     key={i}
-                    className={`h-3 w-3 ${i < Math.floor(contact.rating || 0) ? "text-yellow-400 fill-yellow-400" : "text-muted"}`}
+                    className={`h-3 w-3 ${i < Math.floor(contact.rating || 0) ? "text-yellow-400 fill-yellow-400" : "text-muted-foreground/50"}`}
                   />
                 ))}
               </div>

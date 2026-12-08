@@ -346,6 +346,26 @@ export default function Feed({ authorId, afterComposer }: FeedProps) {
     { id: "custom", postType: "custom" as const, label: "Custom", hint: "Write your own post", icon: Sparkles, color: "text-muted-foreground bg-muted border-border" },
   ];
 
+  const resetPostDraft = () => {
+    setNewPostContent("");
+    setPostMedia([]);
+    setPostLocation("");
+    setTaggedShops([]);
+    setPostTemplate("custom");
+    setSelectedProductId("");
+    setSelectedProductDraft(null);
+    setPriceDrop("");
+  };
+
+  // Closing without posting must discard the draft, otherwise the photos that
+  // came with a suggested new-stock post stay picked the next time it opens.
+  const handleCreatePostOpenChange = (open: boolean) => {
+    setShowCreatePost(open);
+    if (open) return;
+    resetPostDraft();
+    setCreatePostMounted(false);
+  };
+
   const handleTemplateSelect = (templateId: string) => {
     setCreatePostMounted(true);
     const template = postTemplates.find((item) => item.id === templateId);
@@ -428,7 +448,7 @@ export default function Feed({ authorId, afterComposer }: FeedProps) {
                 </AvatarFallback>
               </Avatar>
             </button>
-            <Button variant="outline" className="h-8 flex-1 justify-start text-xs text-muted-foreground" onClick={() => { setPostTemplate("custom"); setCreatePostMounted(true); setShowCreatePost(true); }}>
+            <Button variant="outline" className="h-8 flex-1 justify-start text-xs text-muted-foreground" onClick={() => handleTemplateSelect("custom")}>
               {isShopOwner ? "Promote your business..." : `Post what you’re looking for, ${user?.firstName}?`}
             </Button>
           </div>
@@ -573,8 +593,8 @@ export default function Feed({ authorId, afterComposer }: FeedProps) {
 
       {/* Create Post Dialog */}
       {createPostMounted && (
-      <Dialog open={showCreatePost} onOpenChange={setShowCreatePost}>
-        <DialogContent className="w-[calc(100vw-2rem)] sm:max-w-md p-0">
+      <Dialog open={showCreatePost} onOpenChange={handleCreatePostOpenChange}>
+        <DialogContent className="w-[calc(100vw-2rem)] max-h-[85dvh] overflow-y-auto sm:max-w-md p-0">
             <DialogHeader className="p-3 border-b border-border"><DialogTitle className="text-sm font-bold">{isShopOwner ? "Promote your business" : "Post what you’re looking for"}</DialogTitle></DialogHeader>
           <div className="p-3 space-y-3">
             <div className="flex items-center gap-2">
@@ -626,19 +646,36 @@ export default function Feed({ authorId, afterComposer }: FeedProps) {
             {/* Upload progress bar */}
             <UploadProgressBar uploading={mediaUploading} progress={uploadProgress} error={uploadError} />
 
-            {/* Selected media preview */}
+            {/* Selected media preview — wraps and scrolls so a product with many photos cannot stretch the dialog */}
             {postMedia.length > 0 && (
-              <div className="flex gap-2 overflow-x-auto">{postMedia.map((media, i) => (
-                <div key={i} className="relative shrink-0">
-                  {media.type === "video" ? (
-                    <video src={media.url} className="h-20 w-20 object-cover rounded-lg" muted />
-                  ) : (
-                    <MarketplaceImage src={media.url} className="h-20 w-20 rounded-lg" alt="" fit="cover" />
-                  )}
-                  <button onClick={() => handleRemoveMedia(i)} className="absolute -top-1 -right-1 bg-black/60 rounded-full p-0.5"><X className="h-3 w-3 text-white" /></button>
-                  {media.type === "video" && <div className="absolute bottom-1 left-1 bg-black/60 rounded px-1 text-[8px] text-white">VIDEO</div>}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[10px] text-muted-foreground">
+                  <span>{postMedia.length} {postMedia.length === 1 ? "attachment" : "attachments"}</span>
+                  <button type="button" onClick={() => setPostMedia([])} className="font-medium text-brand hover:underline">
+                    Clear all
+                  </button>
                 </div>
-              ))}</div>
+                <div className="grid max-h-44 grid-cols-4 gap-2 overflow-y-auto pr-1 sm:grid-cols-5">
+                  {postMedia.map((media, i) => (
+                    <div key={i} className="relative aspect-square">
+                      {media.type === "video" ? (
+                        <video src={media.url} className="h-full w-full object-cover rounded-lg" muted />
+                      ) : (
+                        <MarketplaceImage src={media.url} className="h-full w-full rounded-lg" alt="" fit="cover" />
+                      )}
+                      <button
+                        type="button"
+                        aria-label="Remove attachment"
+                        onClick={() => handleRemoveMedia(i)}
+                        className="absolute -top-1 -right-1 bg-black/60 rounded-full p-0.5"
+                      >
+                        <X className="h-3 w-3 text-white" />
+                      </button>
+                      {media.type === "video" && <div className="absolute bottom-1 left-1 bg-black/60 rounded px-1 text-[8px] text-white">VIDEO</div>}
+                    </div>
+                  ))}
+                </div>
+              </div>
             )}
 
             {/* Location tag */}

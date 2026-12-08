@@ -1,9 +1,10 @@
 "use client";
 
 import { useState, useEffect } from "react";
+import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import {
-  MapPin, Store, Calendar, Loader2, ShoppingBag,
+  MapPin, Store, Calendar, Loader2, ShoppingBag, Star,
   MessageCircle, Heart, Package, Image as ImageIcon
 } from "lucide-react";
 import { Card, CardContent } from "@/components/ui/card";
@@ -46,6 +47,18 @@ interface UserShop {
   status: string;
 }
 
+interface ShopReview {
+  id: string;
+  customerId: string;
+  customerName: string;
+  customerAvatar?: string;
+  productId?: string | null;
+  productName?: string;
+  rating: number;
+  comment: string | null;
+  createdAt: string;
+}
+
 interface UserPost {
   id: string;
   content: string;
@@ -68,6 +81,9 @@ export default function ShopProfilePage() {
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [shop, setShop] = useState<UserShop | null>(null);
   const [posts, setPosts] = useState<UserPost[]>([]);
+  const [reviews, setReviews] = useState<ShopReview[]>([]);
+  const [reviewCount, setReviewCount] = useState<number | null>(null);
+  const [averageRating, setAverageRating] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [viewerOpen, setViewerOpen] = useState(false);
   const [viewerImages, setViewerImages] = useState<string[]>([]);
@@ -88,6 +104,26 @@ export default function ShopProfilePage() {
       setPosts(postsData.posts || []);
     }).catch(() => {}).finally(() => setLoading(false));
   }, [userId]);
+
+  // Reviews are public: whoever is looking at the shop can read what customers
+  // said, not just the owner.
+  useEffect(() => {
+    const shopId = shop?.id;
+    if (!shopId) return;
+    let active = true;
+    fetch(`/api/reviews?shopId=${shopId}&limit=20`)
+      .then((response) => (response.ok ? response.json() : null))
+      .then((data) => {
+        if (!active || !data) return;
+        setReviews(Array.isArray(data.reviews) ? data.reviews : []);
+        setReviewCount(typeof data.total === "number" ? data.total : null);
+        setAverageRating(typeof data.avgRating === "number" ? data.avgRating : null);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [shop?.id]);
 
   const handleContact = async () => {
     if (!currentUser?.id || !userId) return;
@@ -181,10 +217,10 @@ export default function ShopProfilePage() {
             {profile.bio && <p className="text-sm text-muted-foreground leading-relaxed">{profile.bio}</p>}
             <div className="flex gap-4 text-center">
               <div className="flex-1"><p className="text-lg font-bold">{posts.length}</p><p className="text-[10px] text-muted-foreground">Posts</p></div>
-              {isShopOwner && shop && (
+              {shop && (
                 <>
-                  <div className="flex-1"><p className="text-lg font-bold">{shop.rating || "—"}</p><p className="text-[10px] text-muted-foreground">Rating</p></div>
-                  <div className="flex-1"><p className="text-lg font-bold">{shop.totalReviews}</p><p className="text-[10px] text-muted-foreground">Reviews</p></div>
+                  <div className="flex-1"><p className="text-lg font-bold">{averageRating ?? shop.rating ?? "—"}</p><p className="text-[10px] text-muted-foreground">Rating</p></div>
+                  <div className="flex-1"><p className="text-lg font-bold">{reviewCount ?? shop.totalReviews}</p><p className="text-[10px] text-muted-foreground">Reviews</p></div>
                 </>
               )}
             </div>
@@ -217,6 +253,78 @@ export default function ShopProfilePage() {
                   </div>
                 </div>
               </div>
+            </CardContent>
+          </Card>
+        )}
+
+        {shop && (
+          <Card id="reviews" className="bg-card border-border scroll-mt-16">
+            <CardContent className="space-y-3 p-4">
+              <div className="flex items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold flex items-center gap-1.5"><Star className="h-4 w-4 text-brand" />Reviews</h3>
+                <span className="flex items-center gap-1 text-xs text-muted-foreground">
+                  <Star className="h-3 w-3 fill-yellow-400 text-yellow-400" aria-hidden="true" />
+                  {averageRating ?? shop.rating ?? "—"} · {reviewCount ?? shop.totalReviews}
+                </span>
+              </div>
+              {reviews.length === 0 ? (
+                <p className="text-xs text-muted-foreground">No reviews yet. Completed orders can be rated by the customer.</p>
+              ) : (
+                <ul className="space-y-3">
+                  {reviews.map((review) => (
+                    <li key={review.id} className="border-t border-border pt-3 first:border-t-0 first:pt-0">
+                      <div className="flex items-center gap-2">
+                        <Avatar className="h-6 w-6">
+                          <AvatarImage src={review.customerAvatar} alt={review.customerName} />
+                          <AvatarFallback className="bg-primary/10 text-[10px] text-brand">
+                            {review.customerName?.[0] || "C"}
+                          </AvatarFallback>
+                        </Avatar>
+                        <Link
+                          href={`/shop/profile/${review.customerId}`}
+                          className="truncate text-xs font-medium hover:text-brand hover:underline"
+                        >
+                          {review.customerName}
+                        </Link>
+                        <span className="ml-auto shrink-0 text-[10px] text-muted-foreground">{formatTimeAgo(review.createdAt)}</span>
+                      </div>
+                      <div className="mt-1 flex items-center gap-0.5" aria-label={`${review.rating} out of 5 stars`}>
+                        {[1, 2, 3, 4, 5].map((star) => (
+                          <Star
+                            key={star}
+                            aria-hidden="true"
+                            className={`h-3 w-3 ${star <= review.rating ? "fill-yellow-400 text-yellow-400" : "text-muted-foreground/50"}`}
+                          />
+                        ))}
+                      </div>
+                      {review.productId && review.productName ? (
+                        isCurrentUser ? (
+                          <Link
+                            href={`/shop/products?product=${review.productId}`}
+                            className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-brand hover:underline"
+                          >
+                            <Package className="h-3 w-3" aria-hidden="true" />
+                            {review.productName}
+                          </Link>
+                        ) : (
+                          <p className="mt-1 flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+                            <Package className="h-3 w-3" aria-hidden="true" />
+                            {review.productName}
+                          </p>
+                        )
+                      ) : (
+                        <p className="mt-1 flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+                          <Package className="h-3 w-3" aria-hidden="true" />
+                          Whole order
+                        </p>
+                      )}
+                      {review.comment && (
+                        <p className="mt-1 whitespace-pre-wrap break-words text-xs text-muted-foreground">{review.comment}</p>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
             </CardContent>
           </Card>
         )}

@@ -62,11 +62,14 @@ export default function ChatListSimple({
     const interval = setInterval(refresh, 10_000);
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", refresh);
+    // A socket-delivered message should update the list and its badges at once.
+    window.addEventListener("chat-message-received", refresh);
 
     return () => {
       clearInterval(interval);
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("chat-message-received", refresh);
     };
   }, [refetch, userId]);
 

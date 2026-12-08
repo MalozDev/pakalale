@@ -58,7 +58,7 @@ export default function OverviewPage() {
           label: "Rating",
           color: "text-purple-400",
           bg: "bg-purple-400/10",
-          href: "/shop/virtual-shop",
+          href: `/shop/profile/${user?.id || ""}#reviews`,
         },
         {
           icon: Users,
@@ -66,7 +66,7 @@ export default function OverviewPage() {
           label: "Reviews",
           color: "text-pink-400",
           bg: "bg-pink-400/10",
-          href: "/shop/virtual-shop",
+          href: `/shop/profile/${user?.id || ""}#reviews`,
         },
       ]
     : [];

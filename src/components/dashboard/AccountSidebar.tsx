@@ -22,10 +22,11 @@ import {
 import { cn } from "@/lib/utils";
 import { useAuthStore } from "@/store/authStore";
 import { useNotificationStore } from "@/store/notificationStore";
+import { useChatStore } from "@/store/chatStore";
 import { cartItemCount, useCartStore } from "@/store/cartStore";
 import { useHydrated } from "@/hooks/useHydrated";
 
-type BadgeKind = "unread" | "cart";
+type BadgeKind = "unread" | "cart" | "chat";
 
 interface SidebarItem {
   href: string;
@@ -41,7 +42,7 @@ const customerItems: SidebarItem[] = [
   { href: "/customer", label: "Dashboard", icon: LayoutDashboard, exact: true },
   { href: "/customer/locations", label: "Shops", icon: MapPin },
   { href: "/customer/search", label: "Search", icon: Search },
-  { href: "/customer/chat", label: "Messages", icon: MessageSquare },
+  { href: "/customer/chat", label: "Messages", icon: MessageSquare, badge: "chat" },
   { href: "/customer/orders", label: "Orders", icon: Package },
   { href: "/customer/cart", label: "Cart", icon: ShoppingCart, badge: "cart" },
   { href: "/customer/saved", label: "Saved items", icon: Heart },
@@ -57,7 +58,7 @@ const shopItems: SidebarItem[] = [
   { href: "/shop/products", label: "Products", icon: Package },
   { href: "/shop/orders", label: "Orders", icon: ShoppingBag },
   { href: "/shop/overview", label: "My Shop", icon: Store, also: ["/shop/virtual-shop", "/shop/sales", "/shop/analytics", "/shop/smart-products"] },
-  { href: "/shop/chat", label: "Messages", icon: MessageSquare },
+  { href: "/shop/chat", label: "Messages", icon: MessageSquare, badge: "chat" },
 ];
 
 const shopAccount: SidebarItem[] = [
@@ -71,6 +72,7 @@ export default function AccountSidebar({ variant }: { variant: "shop" | "custome
   const mounted = useHydrated();
   const { user, logout } = useAuthStore();
   const unread = useNotificationStore((state) => state.unreadCount);
+  const chatUnread = useChatStore((state) => state.totalUnread);
   const cartCount = useCartStore((state) => cartItemCount(state.items));
 
   const isShop = variant === "shop";
@@ -88,7 +90,9 @@ export default function AccountSidebar({ variant }: { variant: "shop" | "custome
 
   const badgeCount = (badge?: BadgeKind) => {
     if (!mounted || !badge) return 0;
-    return badge === "cart" ? cartCount : unread;
+    if (badge === "cart") return cartCount;
+    if (badge === "chat") return chatUnread;
+    return unread;
   };
 
   const renderItem = (item: SidebarItem) => {

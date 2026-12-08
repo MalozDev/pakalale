@@ -4,7 +4,7 @@ import { createElement, useState } from "react";
 import { Heart, Play, ShoppingCart, Star } from "lucide-react";
 import { useHydrated } from "@/hooks/useHydrated";
 import { useWishlistStore } from "@/store/wishlistStore";
-import { formatKwacha, isProductVideo, productDiscount, productImages, productShopName, productVideos } from "@/lib/product";
+import { formatKwacha, isProductVideo, productImages, productShopName, productVideos } from "@/lib/product";
 import { productPlaceholder } from "@/lib/placeholders";
 import { cn } from "@/lib/utils";
 import type { ProductData } from "@/hooks/useApi";
@@ -54,7 +54,6 @@ export default function ProductCard({ product, onOpen, onAddToCart, className, c
   const imageCandidates = [...new Set([...(override ? [override] : []), ...photos, ...videos, fallbackImage])];
   const image = imageCandidates[failedImageCount];
   const isVideo = image ? isProductVideo(image) : false;
-  const discount = productDiscount(product);
   const outOfStock = product.stock <= 0;
   const shopName = productShopName(product);
 
@@ -115,12 +114,6 @@ export default function ProductCard({ product, onOpen, onAddToCart, className, c
           )}
         </button>
 
-        {discount > 0 && (
-          <span className="absolute left-0 top-0 rounded-full bg-primary px-2.5 py-1 text-xs font-bold text-primary-foreground">
-            -{discount}%
-          </span>
-        )}
-
         <button
           type="button"
           aria-pressed={saved}
@@ -155,11 +148,6 @@ export default function ProductCard({ product, onOpen, onAddToCart, className, c
 
         <div className={cn("mt-1.5 flex min-h-6 flex-wrap items-baseline gap-x-2", compact && "mt-1 min-h-5")}>
           <span className={cn("font-bold text-brand", compact ? "text-sm" : "text-lg sm:text-xl")}>{formatKwacha(product.price)}</span>
-          {discount > 0 && product.originalPrice && (
-            <span className="text-xs text-muted-foreground line-through sm:text-sm">
-              {formatKwacha(product.originalPrice)}
-            </span>
-          )}
         </div>
 
         {/* New products default to a rating of 5, so only show earned ratings. */}

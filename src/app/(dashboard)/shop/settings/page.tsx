@@ -19,7 +19,11 @@ import {
   ImageIcon,
   Bell,
   CalendarCheck,
+  LocateFixed,
+  ExternalLink,
+  Trash2,
 } from "lucide-react";
+import PickupMap from "@/components/orders/PickupMap";
 import { useAuthStore } from "@/store/authStore";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -72,6 +76,8 @@ export default function ShopSettingsPage() {
     name: "",
     description: "",
     locationId: "",
+    physicalAddress: "",
+    coordinates: null as { lat: number; lng: number } | null,
     phone: "",
     email: "",
     specialties: [] as string[],
@@ -83,6 +89,7 @@ export default function ShopSettingsPage() {
   });
   const [closedDays, setClosedDays] = useState<Record<string, boolean>>({});
   const [saving, setSaving] = useState(false);
+  const [locating, setLocating] = useState(false);
   const { upload: uploadFile, uploading, progress: uploadProgress } = useUpload({ folder: "pakalale/shop" });
   const [locations, setLocations] = useState<
     Array<{ id: string; name: string; slug: string }>
@@ -117,6 +124,8 @@ export default function ShopSettingsPage() {
         name: s.name || "",
         description: s.description || "",
         locationId: s.locationId || "",
+        physicalAddress: s.physicalAddress || "",
+        coordinates: s.coordinates ?? null,
         phone: typeof s.contact === "object" ? s.contact.phone : "",
         email: typeof s.contact === "object" ? s.contact.email : "",
         specialties: s.specialties || [],
@@ -131,6 +140,38 @@ export default function ShopSettingsPage() {
       });
     }
   }, [shopData]);
+
+  // Pins the shop where the owner is standing; the preview map below updates
+  // immediately so they can confirm the spot before saving.
+  const locateShop = () => {
+    if (!("geolocation" in navigator)) {
+      toast.error("This device cannot read its location");
+      return;
+    }
+    setLocating(true);
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        setShopForm((previous) => ({
+          ...previous,
+          coordinates: {
+            lat: Number(position.coords.latitude.toFixed(6)),
+            lng: Number(position.coords.longitude.toFixed(6)),
+          },
+        }));
+        setLocating(false);
+        toast.success("Shop pin set. Save changes to keep it.");
+      },
+      (cause) => {
+        setLocating(false);
+        toast.error(
+          cause.code === cause.PERMISSION_DENIED
+            ? "Location permission was blocked. Allow it in your browser settings."
+            : "Could not read your location. Make sure GPS is on."
+        );
+      },
+      { enableHighAccuracy: true, timeout: 20_000 }
+    );
+  };
 
   const handleLogout = () => {
     logout();
@@ -167,6 +208,8 @@ export default function ShopSettingsPage() {
         name: shopForm.name,
         description: shopForm.description,
         locationId: shopForm.locationId,
+        physicalAddress: shopForm.physicalAddress,
+        coordinates: shopForm.coordinates,
         contact: {
           phone: shopForm.phone,
           email: shopForm.email,
@@ -385,6 +428,78 @@ export default function ShopSettingsPage() {
                     </div>
                   </div>
                 </div>
+                {/* Exact shop pin used by pickup maps and Google Maps directions */}
+                <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <Label className="text-xs">Shop map pin</Label>
+                      <p className="text-[10px] text-muted-foreground">
+                        Customers open this exact pin in Google Maps when they collect an order.
+                      </p>
+                    </div>
+                    {shopForm.coordinates && (
+                      <a
+                        href={`https://www.google.com/maps/search/?api=1&query=${shopForm.coordinates.lat},${shopForm.coordinates.lng}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-background px-2.5 py-1 text-[10px] font-semibold text-brand hover:bg-muted"
+                      >
+                        <ExternalLink className="h-3 w-3" /> Open
+                      </a>
+                    )}
+                  </div>
+
+                  {shopForm.coordinates ? (
+                    <>
+                      <PickupMap
+                        shop={{ ...shopForm.coordinates, name: shopForm.name || "Your shop" }}
+                        height={160}
+                      />
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-[10px] tabular-nums text-muted-foreground">
+                          {shopForm.coordinates.lat.toFixed(5)}, {shopForm.coordinates.lng.toFixed(5)}
+                        </p>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={locateShop}
+                            disabled={locating}
+                            className="inline-flex items-center gap-1 rounded-full border border-border bg-background px-2.5 py-1 text-[10px] font-medium hover:bg-muted disabled:opacity-60"
+                          >
+                            {locating ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <LocateFixed className="h-3 w-3" />
+                            )}
+                            Update pin
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setShopForm((previous) => ({ ...previous, coordinates: null }))}
+                            className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-[10px] font-medium text-muted-foreground hover:text-destructive"
+                          >
+                            <Trash2 className="h-3 w-3" /> Remove
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={locateShop}
+                      disabled={locating}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-brand/30 bg-background px-3 py-1.5 text-xs font-semibold text-brand hover:bg-muted disabled:opacity-60"
+                    >
+                      {locating ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <LocateFixed className="h-3.5 w-3.5" />
+                      )}
+                      Use my current location
+                    </button>
+                  )}
+                </div>
+
                 <div className="space-y-1.5">
                   <Label className="text-xs">Email</Label>
                   <div className="relative">

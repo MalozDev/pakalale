@@ -98,6 +98,7 @@ function SearchResultsContent() {
   const [showDemandModal, setShowDemandModal] = useState(false);
   const [demandQuery, setDemandQuery] = useState("");
   const [demandSubmitted, setDemandSubmitted] = useState(false);
+  const [demandError, setDemandError] = useState("");
   const [activeTab, setActiveTab] = useState<"all" | "products" | "shops" | "locations">("all");
   const [searchHistory, setSearchHistory] = useState<{ query: string; timestamp: string }[]>([]);
 
@@ -175,8 +176,9 @@ function SearchResultsContent() {
   // Submit demand request
   const handleDemandSubmit = async () => {
     if (!demandQuery.trim() || !user?.id) return;
+    setDemandError("");
     try {
-      await fetch("/api/demand", {
+      const response = await fetch("/api/demand", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -185,6 +187,14 @@ function SearchResultsContent() {
           locationId: user.location || "lusaka",
         }),
       });
+      if (!response.ok) {
+        const data: unknown = await response.json().catch(() => null);
+        const message =
+          typeof data === "object" && data !== null && "error" in data && typeof data.error === "string"
+            ? data.error
+            : "Could not create your request";
+        throw new Error(message);
+      }
       setDemandSubmitted(true);
       setTimeout(() => {
         setShowDemandModal(false);
@@ -192,7 +202,7 @@ function SearchResultsContent() {
         setDemandQuery("");
       }, 2000);
     } catch (e) {
-      console.error("Failed to submit demand:", e);
+      setDemandError(e instanceof Error ? e.message : "Could not create your request");
     }
   };
 
@@ -340,6 +350,33 @@ function SearchResultsContent() {
           </div>
         )}
 
+        {/* Nothing matched: turn the dead end into a product request. */}
+        {noResults && (
+          <Card className="border-dashed border-border bg-card">
+            <CardContent className="px-6 py-10 text-center">
+              <Search className="mx-auto mb-3 h-9 w-9 text-muted-foreground/50" />
+              <h2 className="text-sm font-semibold">
+                No results for &quot;{query}&quot;
+              </h2>
+              <p className="mx-auto mt-1 max-w-sm text-xs text-muted-foreground">
+                No shop is selling this right now. Create a request and shops near you will
+                look for it and get back to you.
+              </p>
+              <Button
+                className="mt-4 bg-primary text-primary-foreground hover:bg-primary/90"
+                onClick={() => {
+                  setDemandQuery(query);
+                  setDemandError("");
+                  setShowDemandModal(true);
+                }}
+              >
+                <Plus className="mr-1 h-4 w-4" />
+                Create a request
+              </Button>
+            </CardContent>
+          </Card>
+        )}
+
         {/* Search Results */}
         {hasResults && !loading && (
           <>
@@ -392,11 +429,6 @@ function SearchResultsContent() {
                           <div className="flex-1 min-w-0">
                             <div className="flex items-start justify-between gap-2">
                               <h4 className="font-medium text-sm truncate">{product.name}</h4>
-                              {product.discount && product.discount > 0 && (
-                                <Badge className="text-[9px] h-4 bg-rose-500/10 text-rose-400 border-0 shrink-0">
-                                  -{product.discount}%
-                                </Badge>
-                              )}
                             </div>
 
                             <div className="flex items-center gap-1 mt-0.5">
@@ -410,11 +442,6 @@ function SearchResultsContent() {
 
                             <div className="flex items-center gap-2 mt-1.5">
                               <span className="text-sm font-bold text-brand">K{product.price.toLocaleString()}</span>
-                              {product.originalPrice && (
-                                <span className="text-[10px] text-muted-foreground line-through">
-                                  K{product.originalPrice.toLocaleString()}
-                                </span>
-                              )}
                             </div>
 
                             <div className="flex items-center gap-2 mt-1 text-[10px] text-muted-foreground">
@@ -547,6 +574,7 @@ function SearchResultsContent() {
                     className="bg-primary text-primary-foreground hover:bg-primary/90"
                     onClick={() => {
                       setDemandQuery(query);
+                      setDemandError("");
                       setShowDemandModal(true);
                     }}
                   >
@@ -575,7 +603,7 @@ function SearchResultsContent() {
                   size="sm"
                   variant="outline"
                   className="h-7 text-[10px] shrink-0"
-                  onClick={() => { setDemandQuery(query); setShowDemandModal(true); }}
+                  onClick={() => { setDemandQuery(query); setDemandError(""); setShowDemandModal(true); }}
                 >
                   <Plus className="h-3 w-3 mr-1" />
                   Request
@@ -627,6 +655,10 @@ function SearchResultsContent() {
                   className="h-11"
                   autoFocus
                 />
+
+                {demandError && (
+                  <p className="text-[11px] font-medium text-red-500">{demandError}</p>
+                )}
 
                 <div className="flex gap-2">
                   <Button

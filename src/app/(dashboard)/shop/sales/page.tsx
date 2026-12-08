@@ -9,9 +9,11 @@ import {
   Loader2,
   ReceiptText,
   Search,
+  PiggyBank,
   ShoppingBag,
   TrendingUp,
   User,
+  Wallet,
 } from "lucide-react";
 import ShopNav from "@/components/ShopNav";
 import { Card, CardContent } from "@/components/ui/card";
@@ -80,15 +82,16 @@ export default function SalesRecordsPage() {
 
   const orders = useMemo(() => data?.orders || [], [data]);
 
-  // A sale is recorded when the customer confirms receipt (status `completed`,
-  // stamped with `saleRecordedAt`). Older completed orders have no stamp.
+  // Cash counts once the goods change hands (`delivered`); Airtel Money stays in
+  // escrow until the customer confirms receipt (`completed`). Both get stamped
+  // with `saleRecordedAt`; older completed orders have no stamp.
   const sales = useMemo<SaleRecord[]>(() => {
     return orders
-      .filter(
-        (order) =>
-          order.status === "completed" ||
-          Boolean((order as OrderData & { saleRecordedAt?: string }).saleRecordedAt)
-      )
+      .filter((order) => {
+        if ((order as OrderData & { saleRecordedAt?: string }).saleRecordedAt) return true;
+        if (order.status === "completed") return true;
+        return order.status === "delivered" && order.paymentMethod !== "airtel_money";
+      })
       .map((order) => {
         const customer = customerOf(order);
         const items = order.items.map(lineOf);
@@ -145,7 +148,9 @@ export default function SalesRecordsPage() {
   const thisMonthRevenue = thisMonth.reduce((sum, sale) => sum + sale.total, 0);
   // Shop-wide figures come from analytics so they cover every sale, not just this page.
   const totalRevenue = analytics?.stats.totalRevenue || 0;
-  const totalSales = analytics?.ordersByStatus.completed || sales.length;
+  const totalSales = analytics?.stats.totalSales ?? sales.length;
+  const totalProfit = analytics?.stats.totalProfit || 0;
+  const capital = analytics?.stats.capital || 0;
 
   const summary = [
     {
@@ -179,6 +184,22 @@ export default function SalesRecordsPage() {
       icon: ReceiptText,
       color: "text-purple-400",
       bg: "bg-purple-400/10",
+    },
+    {
+      label: "Profit",
+      value: formatKwacha(totalProfit),
+      sub: "selling price − cost price",
+      icon: Wallet,
+      color: "text-emerald-600",
+      bg: "bg-emerald-500/10",
+    },
+    {
+      label: "Capital",
+      value: formatKwacha(capital),
+      sub: "money tied up in stock",
+      icon: PiggyBank,
+      color: "text-blue-500",
+      bg: "bg-blue-500/10",
     },
   ];
   const truncated = orders.length >= 200;
@@ -273,8 +294,8 @@ export default function SalesRecordsPage() {
               <ReceiptText className="mx-auto mb-3 h-10 w-10 text-muted-foreground/50" />
               <h2 className="text-sm font-semibold">No sales recorded yet</h2>
               <p className="mx-auto mt-1 max-w-sm text-xs text-muted-foreground">
-                A sale is written here the moment a customer confirms they received an order.
-                Pending and cancelled orders are not counted.
+                A sale is written here the moment you hand the goods over. Pending and
+                cancelled orders are not counted.
               </p>
               <Link
                 href="/shop/orders"

@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import Image from "next/image";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
@@ -12,6 +12,7 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import AnimatedSearch from "./AnimatedSearch";
 import SearchOverlay from "./SearchOverlay";
 import { useNotificationStore } from "@/store/notificationStore";
+import { useChatStore } from "@/store/chatStore";
 import { useCountPolling } from "@/hooks/useCountPolling";
 import { useHydrated } from "@/hooks/useHydrated";
 import { cartItemCount, useCartStore } from "@/store/cartStore";
@@ -19,8 +20,6 @@ import { useWishlistStore } from "@/store/wishlistStore";
 import { useAuthStore } from "@/store/authStore";
 import { useNavScrollVisibility } from "@/hooks/useNavScrollVisibility";
 import { cn } from "@/lib/utils";
-
-const POLL_INTERVAL = 30_000;
 
 interface HeaderProps {
   activeTab?: string;
@@ -32,7 +31,6 @@ export default function Header({ activeTab = "home", userId, title }: HeaderProp
   const router = useRouter();
   const { user } = useAuthStore();
   const [open, setOpen] = useState(false);
-  const [chatUnreadCount, setChatUnreadCount] = useState(0);
   const [searchOpen, setSearchOpen] = useState(false);
   const cartItems = useCartStore((state) => state.items);
   const savedCount = useWishlistStore((state) => state.items.length);
@@ -40,57 +38,10 @@ export default function Header({ activeTab = "home", userId, title }: HeaderProp
   const mounted = useHydrated();
   const cartCount = mounted ? cartItemCount(cartItems) : 0;
   const unreadCount = useNotificationStore((s) => s.unreadCount);
-  const setUnreadCount = useNotificationStore((s) => s.setUnreadCount);
+  const chatUnreadCount = useChatStore((s) => s.totalUnread);
 
-  // Start polling for notification counts
+  // Polls notification and chat badge counts and seeds their shared stores.
   useCountPolling(userId);
-
-  // Initial fetch + periodic polling for chat unread
-  useEffect(() => {
-    if (!userId) return;
-
-    const fetchChatCount = async () => {
-      try {
-        const res = await fetch(`/api/chat?userId=${userId}`);
-        if (!res.ok) return;
-        const d = await res.json();
-        setChatUnreadCount(d.totalUnread || 0);
-      } catch { /* ignore */ }
-    };
-
-    fetchChatCount();
-    const iv = setInterval(fetchChatCount, POLL_INTERVAL);
-
-    // Refetch when user returns to tab
-    const handleVisibility = () => {
-      if (document.visibilityState === "visible") fetchChatCount();
-    };
-    document.addEventListener("visibilitychange", handleVisibility);
-
-    return () => {
-      clearInterval(iv);
-      document.removeEventListener("visibilitychange", handleVisibility);
-    };
-  }, [userId, setUnreadCount]);
-
-  // Real-time chat unread updates via global socket events
-  useEffect(() => {
-    const handleCountUpdate = (e: Event) => {
-      const detail = (e as CustomEvent).detail;
-      if (detail?.totalUnread !== undefined) {
-        setChatUnreadCount(detail.totalUnread);
-      }
-    };
-    const handleIncrement = () => {
-      setChatUnreadCount((prev) => prev + 1);
-    };
-    window.addEventListener("chat-unread-update", handleCountUpdate);
-    window.addEventListener("chat-unread-increment", handleIncrement);
-    return () => {
-      window.removeEventListener("chat-unread-update", handleCountUpdate);
-      window.removeEventListener("chat-unread-increment", handleIncrement);
-    };
-  }, []);
 
   const navItems = [
     { id: "home", label: "Home", icon: Home, href: "/customer" },

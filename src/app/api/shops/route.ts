@@ -79,7 +79,7 @@ function productDto(product: {
     price: Number(product.price),
     originalPrice: product.originalPrice === null ? undefined : Number(product.originalPrice),
     discount: product.discount === null ? undefined : Number(product.discount),
-    rating: product.rating === null ? 5 : Number(product.rating),
+    rating: product.rating === null ? 0 : Number(product.rating),
     images: product.imagesUrl,
   };
 }
@@ -305,6 +305,26 @@ export async function PUT(request: NextRequest) {
       if (typeof body.contact.phone === "string") updateData.contactPhone = body.contact.phone;
       if (typeof body.contact.email === "string") updateData.contactEmail = body.contact.email;
       if (typeof body.contact.whatsapp === "string") updateData.contactWhatsapp = body.contact.whatsapp;
+    }
+    if (body.coordinates !== undefined) {
+      if (body.coordinates === null) {
+        updateData.latitude = null;
+        updateData.longitude = null;
+      } else {
+        const point = body.coordinates as { lat?: unknown; lng?: unknown };
+        if (
+          typeof point?.lat !== "number" ||
+          typeof point?.lng !== "number" ||
+          !Number.isFinite(point.lat) ||
+          !Number.isFinite(point.lng) ||
+          Math.abs(point.lat) > 90 ||
+          Math.abs(point.lng) > 180
+        ) {
+          return NextResponse.json({ error: "A valid map pin is required" }, { status: 400 });
+        }
+        updateData.latitude = point.lat;
+        updateData.longitude = point.lng;
+      }
     }
     if (body.profileImage !== undefined) updateData.profileImageUrl = body.profileImage;
     if (Array.isArray(body.images)) updateData.imagesUrl = body.images.filter((image: unknown): image is string => typeof image === "string");

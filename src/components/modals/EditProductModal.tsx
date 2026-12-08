@@ -53,7 +53,7 @@ export default function EditProductModal({
     name: "",
     description: "",
     price: "",
-    originalPrice: "",
+    costPrice: "",
     category: "Other",
     stock: "0",
     tags: "",
@@ -69,7 +69,7 @@ export default function EditProductModal({
         name: product.name || "",
         description: product.description || "",
         price: product.price?.toString() || "",
-        originalPrice: product.originalPrice?.toString() || "",
+        costPrice: product.costPrice?.toString() || "",
         category: product.category || "Other",
         stock: product.stock?.toString() || "0",
         tags: product.tags?.join(", ") || "",
@@ -113,16 +113,10 @@ export default function EditProductModal({
           .filter(Boolean),
       };
 
-      if (form.originalPrice) {
-        updateData.originalPrice = parseFloat(form.originalPrice);
-        updateData.discount = Math.round(
-          ((parseFloat(form.originalPrice) - parseFloat(form.price)) /
-            parseFloat(form.originalPrice)) *
-            100
-        );
+      if (form.costPrice) {
+        updateData.costPrice = parseFloat(form.costPrice);
       } else {
-        updateData.originalPrice = undefined;
-        updateData.discount = undefined;
+        updateData.costPrice = null;
       }
 
       await updateProduct(product.id, updateData);
@@ -218,10 +212,10 @@ export default function EditProductModal({
               />
             </div>
 
-            {/* Price & Original Price */}
+            {/* Selling price & what the shop paid for the stock */}
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">
-                <Label className="text-xs">Price (K) *</Label>
+                <Label className="text-xs">Selling price (K) *</Label>
                 <Input
                   type="number"
                   placeholder="0"
@@ -233,18 +227,22 @@ export default function EditProductModal({
                 />
               </div>
               <div className="space-y-1.5">
-                <Label className="text-xs">Original Price (K)</Label>
+                <Label className="text-xs">Cost price (K)</Label>
                 <Input
                   type="number"
-                  placeholder="Optional"
-                  value={form.originalPrice}
+                  placeholder="What you paid"
+                  value={form.costPrice}
                   onChange={(e) =>
-                    setForm((p) => ({ ...p, originalPrice: e.target.value }))
+                    setForm((p) => ({ ...p, costPrice: e.target.value }))
                   }
                   min="0"
                 />
               </div>
             </div>
+            <p className="-mt-2 text-[10px] text-muted-foreground">
+              The cost price is private and only used to work out your profit and capital.
+              Discounts come from promotion posts.
+            </p>
 
             {/* Category & Stock */}
             <div className="grid grid-cols-2 gap-3">

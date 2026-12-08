@@ -3,7 +3,11 @@
  *
  *   order_placed  → the customer checked out; both shop and customer are notified
  *   approved      → the shop confirmed the order. For delivery this books the
- *                   courier; for pickup the goods are ready to collect
+ *                   courier; for pickup the shop has the stock and the goods
+ *                   are ready to collect
+ *   en_route      → pickup only: the customer started off to the shop
+ *   arrived       → pickup only: the customer is at the shop. The shop only
+ *                   sees the handover option after this step
  *   agent_assigned → Yango found a courier, who is on the way to the shop
  *                   (pickup orders skip this step)
  *   delivery_in_progress → the shop handed the parcel to the courier and it is
@@ -16,6 +20,8 @@
 export const ORDER_STATUSES = [
   "order_placed",
   "approved",
+  "en_route",
+  "arrived",
   "agent_assigned",
   "delivery_in_progress",
   "delivered",
@@ -28,6 +34,8 @@ export type OrderStatus = (typeof ORDER_STATUSES)[number];
 export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
   order_placed: "Awaiting shop",
   approved: "Shop confirmed",
+  en_route: "Customer started off",
+  arrived: "Customer arrived",
   agent_assigned: "Courier assigned",
   delivery_in_progress: "Dispatched",
   delivered: "Delivered",
@@ -36,7 +44,9 @@ export const ORDER_STATUS_LABELS: Record<OrderStatus, string> = {
 };
 
 const PICKUP_LABELS: Partial<Record<OrderStatus, string>> = {
-  approved: "Ready for pickup",
+  approved: "Stock confirmed",
+  en_route: "Started off",
+  arrived: "Arrived at shop",
   delivered: "Handed over",
 };
 
@@ -87,6 +97,8 @@ export type OrderStatusTone = "success" | "danger" | "progress" | "pending" | "n
 const STATUS_TONES: Record<OrderStatus, OrderStatusTone> = {
   order_placed: "pending",
   approved: "progress",
+  en_route: "progress",
+  arrived: "progress",
   agent_assigned: "progress",
   delivery_in_progress: "progress",
   delivered: "success",
@@ -162,7 +174,11 @@ export function nextShopStatus(status: string, deliveryMethod?: string): OrderSt
     case "order_placed":
       return "approved";
     case "approved":
-      return deliveryMethod === "pickup" ? "delivered" : "delivery_in_progress";
+      // Pickup waits for the customer to start off and arrive; the shop only
+      // hands the goods over once the customer says they are there.
+      return deliveryMethod === "pickup" ? null : "delivery_in_progress";
+    case "arrived":
+      return deliveryMethod === "pickup" ? "delivered" : null;
     case "agent_assigned":
       return "delivery_in_progress";
     case "delivery_in_progress":
@@ -180,6 +196,7 @@ export function shopActionLabel(next: OrderStatus, deliveryMethod?: string) {
     return "Hand to courier";
   }
   if (next === "delivered") return deliveryMethod === "pickup" ? "Hand over goods" : "Mark delivered";
+  if (next === "arrived") return "Customer arrived";
   if (next === "agent_assigned") return "Courier assigned";
   return "Update order";
 }
@@ -191,7 +208,7 @@ export function customerCanConfirmCompletion(status: string) {
 
 /** Both sides may back out until the goods are delivered. */
 export function canCancelOrder(status: string) {
-  return ["order_placed", "approved", "agent_assigned", "delivery_in_progress"].includes(
+  return ["order_placed", "approved", "en_route", "arrived", "agent_assigned", "delivery_in_progress"].includes(
     normalizeOrderStatus(status)
   );
 }
@@ -232,7 +249,9 @@ export function orderLifecycleSteps(deliveryMethod?: string): LifecycleStep[] {
   if (deliveryMethod === "pickup") {
     return [
       { status: "order_placed", label: "Order placed" },
-      { status: "approved", label: "Shop confirmed", detail: "Ready for pickup" },
+      { status: "approved", label: "Stock confirmed", detail: "Ready for pickup" },
+      { status: "en_route", label: "Started off", detail: "Customer is on the way" },
+      { status: "arrived", label: "Arrived", detail: "Customer is at the shop" },
       { status: "delivered", label: "Handed over" },
       { status: "completed", label: "Sale closed" },
     ];

@@ -15,7 +15,7 @@ import {
 } from "@/hooks/useApi";
 import { useOnlineStore } from "@/store/onlineStore";
 import { useSocket, type SocketMessage } from "@/hooks/useSocket";
-import { chatDayKey, formatChatDateDivider, formatLastSeen } from "@/lib/formatTime";
+import { formatLastSeen, groupMessagesByDay } from "@/lib/formatTime";
 import { getMessageReplyPreview } from "@/lib/chat";
 
 export default function ShopChatPage() {
@@ -34,9 +34,6 @@ export default function ShopChatPage() {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const unreadDividerRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
-  // Floating date pill (WhatsApp style) — tracks the day dividers we've scrolled past
-  const [stickyDateLabel, setStickyDateLabel] = useState<string | null>(null);
-  const dateDividerRefs = useRef(new Map<string, HTMLDivElement>());
   const hasScrolledOnOpen = useRef(false);
   const isUserScrolledUp = useRef(false);
   const typingTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -63,18 +60,9 @@ export default function ShopChatPage() {
 
   const hasUnread = unreadDividerIndex >= 0;
 
-  // The date pill shows the day of the last divider scrolled above the top edge,
-  // and hides while that divider itself is still visible in the flow.
-  const updateStickyDate = useCallback(() => {
-    const container = messagesContainerRef.current;
-    if (!container) return;
-    const scrollTop = container.scrollTop;
-    let label: string | null = null;
-    dateDividerRefs.current.forEach((el) => {
-      if (el.offsetTop <= scrollTop + 2) label = el.textContent;
-    });
-    setStickyDateLabel(label);
-  }, []);
+  // Messages grouped per day: every day owns its label, which pins to the top
+  // of that day's messages until the next day's label pushes it away.
+  const messageGroups = useMemo(() => groupMessagesByDay(allMessages), [allMessages]);
 
   const handleScroll = useCallback(() => {
     const container = messagesContainerRef.current;
@@ -82,8 +70,7 @@ export default function ShopChatPage() {
     const isAtBottom =
       container.scrollHeight - container.scrollTop - container.clientHeight < 50;
     isUserScrolledUp.current = !isAtBottom;
-    updateStickyDate();
-  }, [updateStickyDate]);
+  }, []);
 
   useEffect(() => {
     if (!messagesEndRef.current || allMessages.length === 0) return;
@@ -103,12 +90,6 @@ export default function ShopChatPage() {
       messagesEndRef.current.scrollIntoView({ behavior: "smooth" });
     }
   }, [allMessages, hasUnread]);
-
-  // Keep the floating date pill in sync after auto-scrolls and new messages
-  useEffect(() => {
-    const t = setTimeout(updateStickyDate, 60);
-    return () => clearTimeout(t);
-  }, [allMessages, activeChat?.id, updateStickyDate]);
 
   useEffect(() => {
     if (
@@ -197,7 +178,7 @@ export default function ShopChatPage() {
     [activeChat?.id]
   );
 
-  const { isConnected, sendMessage: sendSocketMessage, startTyping, stopTyping } = useSocket({
+  const { startTyping, stopTyping } = useSocket({
     userId: user?.id,
     chatId: activeChat?.id || undefined,
     onMessage: handleNewMessage,
@@ -284,19 +265,8 @@ export default function ShopChatPage() {
       setReplyTo(null);
     }
 
-    if (isConnected) {
-      const recipientId = activeChat.otherParticipant?.id;
-      sendSocketMessage({
-        chatId: activeChat.id,
-        senderId: user.id,
-        senderName,
-        senderRole: "shop_owner",
-        content,
-        type: type || "text",
-        ...(recipientId ? { recipientId } : {}),
-      });
-    }
-
+    // The chat API delivers the message over the socket itself, so sending here
+    // would duplicate the message and double the receiver's unread badge.
     try {
       await sendMessage(
         payload as Parameters<typeof sendMessage>[0]
@@ -471,34 +441,17 @@ export default function ShopChatPage() {
           className="relative flex-1 overflow-y-auto flex flex-col p-3 pb-[60px] lg:px-8"
           onScroll={handleScroll}
         >
-          {/* Floating date pill — pinned just below the header while scrolling */}
-          <div className="sticky top-0 z-20 h-0 flex justify-center pointer-events-none">
-            {stickyDateLabel && (
-              <span className="mt-1 rounded-full bg-muted/95 backdrop-blur px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground shadow-sm">
-                {stickyDateLabel}
-              </span>
-            )}
-          </div>
           <div className="flex-1" />
-          {allMessages.map((message, idx) => {
-            const showDateDivider =
-              idx === 0 || chatDayKey(allMessages[idx - 1].timestamp) !== chatDayKey(message.timestamp);
-            return (
-            <div key={message.id} className="mb-3">
-              {showDateDivider && (
-                <div
-                  className="flex justify-center py-2"
-                  ref={(el) => {
-                    const key = chatDayKey(message.timestamp);
-                    if (el) dateDividerRefs.current.set(key, el);
-                    else dateDividerRefs.current.delete(key);
-                  }}
-                >
-                  <span className="rounded-full bg-muted px-3 py-1 text-[10px] font-semibold uppercase tracking-wide text-muted-foreground shadow-sm">
-                    {formatChatDateDivider(message.timestamp)}
-                  </span>
-                </div>
-              )}
+          {messageGroups.map((group) => (
+            <section key={group.key} className="shrink-0">
+              {/* Day label: pinned to the top of its own day, then pushed away by the next one. */}
+              <div className="sticky top-0 z-20 flex justify-center py-2 pointer-events-none">
+                <span className="rounded-full bg-muted px-4 py-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground shadow-sm">
+                  {group.label}
+                </span>
+              </div>
+          {group.entries.map(({ message, index: idx }) => (
+            <div key={message.id} className="mb-3 shrink-0">
               {idx === unreadDividerIndex && (
                 <div
                   ref={unreadDividerRef}
@@ -530,8 +483,9 @@ export default function ShopChatPage() {
                 isDelivered={message.senderId === user?.id && !message.id.startsWith("pending-") && activeChat?.otherParticipant?.id != null && useOnlineStore.getState().onlineUserIds.has(activeChat.otherParticipant.id)}
               />
             </div>
-            );
-          })}
+          ))}
+            </section>
+          ))}
           {typingUser && (
             <div className="flex items-center gap-2 text-xs text-muted-foreground px-2">
               <div className="flex gap-1">

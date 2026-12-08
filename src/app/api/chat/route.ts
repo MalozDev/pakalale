@@ -4,6 +4,7 @@ import { prisma } from "@/lib/prisma";
 import { getSessionUser } from "@/lib/session";
 import { getMessageReplyPreview } from "@/lib/chat";
 import { createNotification } from "@/lib/notifications";
+import { emitChatMessage, emitChatUnreadCount } from "@/lib/chatRealtime";
 import { getCached, setCache, invalidateCache } from "@/lib/cache";
 
 export const maxDuration = 30;
@@ -165,6 +166,18 @@ export async function POST(request: NextRequest) {
       const recipients = await prisma.user.findMany({ where: { id: { in: recipientIds } }, select: { id: true, role: true } });
       const roles = new Map(recipients.map((recipient) => [recipient.id, recipient.role]));
       await Promise.all(recipientIds.map((recipientId) => createNotification({ userId: recipientId, type: "message", title: `New message from ${senderName}`, message: created.content.length > 100 ? `${created.content.slice(0, 100)}...` : created.content, actionUrl: `/${roles.get(recipientId) === "ShopOwner" ? "shop" : "customer"}/chat?chatId=${chatId}` })));
+      // The REST route writes the message, so it also owns the realtime push:
+      // recipients get the message event plus their fresh unread badge count.
+      await emitChatMessage({
+        chatId,
+        messageId: created.id,
+        senderId: session.id,
+        senderName,
+        content: created.content,
+        type: created.type.toLowerCase(),
+        createdAt: created.createdAt.toISOString(),
+        recipientIds,
+      });
       return NextResponse.json({ message: messageDto(created) }, { status: 201 });
     }
 
@@ -210,6 +223,7 @@ export async function PUT(request: NextRequest) {
         if (unread.length) await tx.messageRead.createMany({ data: unread.map((message) => ({ messageId: message.id, userId: session.id })), skipDuplicates: true });
       });
       invalidateChat(chatId, [session.id]);
+      await emitChatUnreadCount(session.id);
       return NextResponse.json({ success: true });
     }
     if ((action === "edit" || action === "delete") && typeof messageId === "string") {

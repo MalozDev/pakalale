@@ -11,6 +11,14 @@ import OrderLifecycle from "@/components/orders/OrderLifecycle";
 import OrderPaymentBadge from "@/components/orders/OrderPaymentBadge";
 import PickupJourney from "@/components/orders/PickupJourney";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { formatKwacha } from "@/lib/product";
 import { DELIVERY_INTEGRATION_ENABLED } from "@/lib/delivery/config";
@@ -50,6 +58,7 @@ interface CustomerOrder {
   id: string;
   status: string;
   review?: OrderReview | null;
+  cancellationReason?: string | null;
   items: OrderLine[];
   subtotal?: number;
   deliveryFee?: number;
@@ -67,6 +76,7 @@ interface CustomerOrder {
         ownerId?: string;
         profileImage?: string;
         locationId?: string;
+        physicalAddress?: string | null;
         coordinates?: { lat?: number; lng?: number };
       };
   deliveryAgent?: {
@@ -111,19 +121,31 @@ const deliveryLabel: Record<string, string> = {
 
 function shopFields(shop: CustomerOrder["shopId"]) {
   return typeof shop === "string"
-    ? { id: shop, name: "Shop", ownerId: "", profileImage: "", locationId: "", coordinates: undefined }
+    ? { id: shop, name: "Shop", ownerId: "", profileImage: "", locationId: "", physicalAddress: null, coordinates: undefined }
     : {
         id: shop.id || "",
         name: shop.name || "Shop",
         ownerId: shop.ownerId || "",
         profileImage: shop.profileImage || "",
         locationId: shop.locationId || "",
+        physicalAddress: shop.physicalAddress ?? null,
         coordinates: shop.coordinates,
       };
 }
 
 function productName(line: OrderLine) {
   return typeof line.productId === "string" ? "Product" : line.productId.name || "Product";
+}
+
+// A review belongs to the whole order. When every item is the same product the
+// rating also counts towards that product, otherwise it stays a shop review.
+function orderProductId(order: CustomerOrder): string | undefined {
+  const ids = new Set<string>();
+  for (const line of order.items) {
+    const id = typeof line.productId === "string" ? line.productId : line.productId?.id;
+    if (id) ids.add(id);
+  }
+  return ids.size === 1 ? Array.from(ids)[0] : undefined;
 }
 
 function isOrderReview(value: unknown): value is OrderReview {
@@ -152,6 +174,9 @@ export default function CustomerOrdersPage() {
   const [reviewDrafts, setReviewDrafts] = useState<Record<string, ReviewDraft>>({});
   const [dismissedReviews, setDismissedReviews] = useState<Record<string, boolean>>({});
   const [submittingReview, setSubmittingReview] = useState<string | null>(null);
+  // Asks for the rating the moment a sale is closed, so it is not left to the
+  // customer noticing the review block further down the order card.
+  const [reviewPromptOrder, setReviewPromptOrder] = useState<CustomerOrder | null>(null);
 
   const loadOrders = useCallback(async () => {
     setError("");
@@ -298,6 +323,7 @@ export default function CustomerOrdersPage() {
             : "Parcel confirmed. The shop and courier have been paid.",
           { id: "customer-order-update" }
         );
+        if (!order.review) setReviewPromptOrder({ ...order, status: "completed" });
       }
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not update this order");
@@ -306,8 +332,12 @@ export default function CustomerOrdersPage() {
     }
   };
 
-  const submitReview = async (order: CustomerOrder, rating: number, comment: string) => {
-    if (!user?.id) return;
+  const submitReview = async (
+    order: CustomerOrder,
+    rating: number,
+    comment: string
+  ): Promise<boolean> => {
+    if (!user?.id) return false;
     setError("");
     setSubmittingReview(order.id);
     try {
@@ -316,6 +346,7 @@ export default function CustomerOrdersPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           orderId: order.id,
+          productId: orderProductId(order),
           rating,
           comment: comment.trim() || undefined,
         }),
@@ -349,10 +380,12 @@ export default function CustomerOrdersPage() {
           : "Review submitted. Thanks for your feedback!",
         { id: "customer-review" }
       );
+      return true;
     } catch (cause) {
       toast.error(cause instanceof Error ? cause.message : "Could not submit review", {
         id: "customer-review",
       });
+      return false;
     } finally {
       setSubmittingReview(null);
     }
@@ -539,7 +572,14 @@ export default function CustomerOrdersPage() {
                     </p>
                   )}
 
-                  {isPickup && status === "approved" && (
+                  {status === "cancelled" && (
+                    <p className="rounded-lg border border-destructive/25 bg-destructive/5 p-2.5 text-xs text-muted-foreground">
+                      <span className="font-semibold text-destructive">Cancelled. </span>
+                      {order.cancellationReason ? `Reason: ${order.cancellationReason}` : "No reason was recorded."}
+                    </p>
+                  )}
+
+                  {isPickup && ["approved", "en_route", "arrived"].includes(status) && (
                     <PickupJourney
                       orderId={order.id}
                       role="customer"
@@ -622,7 +662,7 @@ export default function CustomerOrdersPage() {
                           <Star
                             key={star}
                             aria-hidden="true"
-                            className={`h-4 w-4 ${star <= (order.review?.rating ?? 0) ? "fill-yellow-400 text-yellow-400" : "text-muted"}`}
+                            className={`h-4 w-4 ${star <= (order.review?.rating ?? 0) ? "fill-yellow-400 text-yellow-400" : "text-muted-foreground/50"}`}
                           />
                         ))}
                       </div>
@@ -663,7 +703,7 @@ export default function CustomerOrdersPage() {
                             >
                               <Star
                                 aria-hidden="true"
-                                className={`h-5 w-5 ${star <= (reviewDrafts[order.id]?.rating || 0) ? "fill-yellow-400 text-yellow-400" : "text-muted"}`}
+                                className={`h-5 w-5 ${star <= (reviewDrafts[order.id]?.rating || 0) ? "fill-yellow-400 text-yellow-400" : "text-muted-foreground/50"}`}
                               />{" "}
                             </button>
                           ))}
@@ -726,6 +766,112 @@ export default function CustomerOrdersPage() {
           })
         )}
       </main>
+
+      {/* Straight after the sale closes, ask for the rating instead of leaving it
+          to the customer to find the review block down the order card. */}
+      <Dialog
+        open={Boolean(reviewPromptOrder)}
+        onOpenChange={(open) => {
+          if (!open) setReviewPromptOrder(null);
+        }}
+      >
+        {reviewPromptOrder && (
+          <DialogContent className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>How was your order?</DialogTitle>
+              <DialogDescription>
+                Rate {shopFields(reviewPromptOrder.shopId).name} so other customers know what to
+                expect. You can only rate an order once.
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-3">
+              <div className="flex justify-center gap-1.5" aria-label="Rate your order">
+                {STARS.map((star) => (
+                  <button
+                    key={star}
+                    type="button"
+                    aria-label={`${star} star${star === 1 ? "" : "s"}`}
+                    aria-pressed={reviewDrafts[reviewPromptOrder.id]?.rating === star}
+                    disabled={submittingReview === reviewPromptOrder.id}
+                    className="rounded p-1 transition-transform hover:scale-110 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                    onClick={() =>
+                      setReviewDrafts((prev) => ({
+                        ...prev,
+                        [reviewPromptOrder.id]: {
+                          rating: star,
+                          comment: prev[reviewPromptOrder.id]?.comment || "",
+                        },
+                      }))
+                    }
+                  >
+                    <Star
+                      aria-hidden="true"
+                      className={`h-9 w-9 ${
+                        star <= (reviewDrafts[reviewPromptOrder.id]?.rating || 0)
+                          ? "fill-yellow-400 text-yellow-400"
+                          : "text-muted-foreground/50"
+                      }`}
+                    />
+                  </button>
+                ))}
+              </div>
+
+              <Textarea
+                value={reviewDrafts[reviewPromptOrder.id]?.comment || ""}
+                onChange={(event) =>
+                  setReviewDrafts((prev) => ({
+                    ...prev,
+                    [reviewPromptOrder.id]: {
+                      rating: prev[reviewPromptOrder.id]?.rating ?? null,
+                      comment: event.target.value,
+                    },
+                  }))
+                }
+                placeholder="Say a little more (optional)..."
+                maxLength={1000}
+                disabled={submittingReview === reviewPromptOrder.id}
+                className="h-20 resize-none text-sm"
+              />
+            </div>
+
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={submittingReview === reviewPromptOrder.id}
+                onClick={() => setReviewPromptOrder(null)}
+              >
+                Skip
+              </Button>
+              <Button
+                type="button"
+                disabled={
+                  submittingReview === reviewPromptOrder.id ||
+                  !reviewDrafts[reviewPromptOrder.id]?.rating
+                }
+                onClick={async () => {
+                  const draft = reviewDrafts[reviewPromptOrder.id];
+                  if (!draft?.rating) return;
+                  const saved = await submitReview(
+                    reviewPromptOrder,
+                    draft.rating,
+                    draft.comment
+                  );
+                  if (saved) setReviewPromptOrder(null);
+                }}
+              >
+                {submittingReview === reviewPromptOrder.id ? (
+                  <Loader2 className="mr-1 h-4 w-4 animate-spin" />
+                ) : (
+                  <CheckCircle2 className="mr-1 h-4 w-4" />
+                )}
+                Submit review
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        )}
+      </Dialog>
     </div>
   );
 }

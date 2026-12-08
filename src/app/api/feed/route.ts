@@ -215,6 +215,30 @@ export async function PUT(request: NextRequest) {
       invalidateCache("feed:");
       return NextResponse.json({ likes, dislikes, liked: isLike ? !own : false, disliked: isLike ? false : !own });
     }
+    if (action === "end_promotion") {
+      if (post.authorId !== session.id && session.role !== "admin") {
+        return NextResponse.json({ error: "Only the shop that posted this promotion can end it" }, { status: 403 });
+      }
+      const full = await prisma.feedPost.findUnique({ where: { id }, select: { productSnapshot: true } });
+      const snapshot = full?.productSnapshot;
+      let nextSnapshot: Prisma.InputJsonValue | undefined;
+      if (snapshot && typeof snapshot === "object" && !Array.isArray(snapshot)) {
+        // Put the price back to what it was before the sale, so both the post and
+        // checkout (which reads the same snapshot) return to the normal price.
+        const record = { ...(snapshot as Record<string, unknown>) };
+        const original = Number(record.originalPrice);
+        if (Number.isFinite(original) && original > 0) record.price = original;
+        delete record.originalPrice;
+        delete record.discount;
+        nextSnapshot = record as Prisma.InputJsonValue;
+      }
+      await prisma.feedPost.update({
+        where: { id },
+        data: { isPromotion: false, postType: PostType.General, ...(nextSnapshot ? { productSnapshot: nextSnapshot } : {}) },
+      });
+      invalidateCache("feed:");
+      return NextResponse.json({ ended: true });
+    }
     return NextResponse.json({ error: "Invalid action" }, { status: 400 });
   } catch (error) {
     console.error("Feed PUT error:", error);

@@ -11,6 +11,7 @@ import {
   MessageSquare,
   Package,
   RefreshCw,
+  Star,
   Store,
   Truck,
   Wallet,
@@ -44,9 +45,18 @@ interface OrderLine {
   productId: string | { id?: string; name?: string };
 }
 
+interface OrderReview {
+  id: string;
+  rating: number;
+  comment: string;
+  createdAt: string;
+}
+
 interface ShopOrder {
   id: string;
   status: string;
+  review?: OrderReview | null;
+  cancellationReason?: string | null;
   items: OrderLine[];
   subtotal?: number;
   deliveryFee?: number;
@@ -95,6 +105,7 @@ interface ShopOrder {
 interface ShopDetails {
   name?: string;
   locationId?: string;
+  physicalAddress?: string | null;
   coordinates?: { lat?: number; lng?: number };
 }
 
@@ -145,7 +156,12 @@ export default function ShopOrdersPage() {
         const data = await response.json();
         const shop = data.shop || data.shops?.[0];
         if (active && shop) {
-          setShopDetails({ name: shop.name, locationId: shop.locationId, coordinates: shop.coordinates });
+          setShopDetails({
+            name: shop.name,
+            locationId: shop.locationId,
+            physicalAddress: shop.physicalAddress,
+            coordinates: shop.coordinates,
+          });
         }
       })
       .catch(() => undefined);
@@ -463,7 +479,37 @@ export default function ShopOrdersPage() {
                     {order.deliveryAddress && <p className="text-xs text-muted-foreground">Deliver to: {order.deliveryAddress}</p>}
                     {order.notes && <p className="text-xs text-muted-foreground">Note: {order.notes}</p>}
 
-                    {isPickup && ["approved", "delivered"].includes(status) && (
+                    {status === "cancelled" && (
+                      <p className="rounded-lg border border-destructive/25 bg-destructive/5 p-2.5 text-xs text-muted-foreground">
+                        <span className="font-semibold text-destructive">Cancelled. </span>
+                        {order.cancellationReason ? `Reason: ${order.cancellationReason}` : "No reason was recorded."}
+                      </p>
+                    )}
+
+                    {status === "completed" && order.review && (
+                      <div className="rounded-lg border border-border bg-muted/40 p-3">
+                        <p className="text-xs font-semibold">Customer review</p>
+                        <div
+                          className="mt-1 flex items-center gap-0.5"
+                          aria-label={`${order.review.rating} out of 5 stars`}
+                        >
+                          {[1, 2, 3, 4, 5].map((star) => (
+                            <Star
+                              key={star}
+                              aria-hidden="true"
+                              className={`h-3.5 w-3.5 ${star <= order.review!.rating ? "fill-yellow-400 text-yellow-400" : "text-muted-foreground/50"}`}
+                            />
+                          ))}
+                        </div>
+                        {order.review.comment && (
+                          <p className="mt-1 whitespace-pre-wrap break-words text-xs text-muted-foreground">
+                            {order.review.comment}
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                    {isPickup && ["approved", "en_route", "arrived"].includes(status) && (
                       <PickupJourney
                         orderId={order.id}
                         role="shop"
@@ -471,6 +517,7 @@ export default function ShopOrdersPage() {
                         shop={{
                           name: shopDetails.name || "Your shop",
                           locationId: shopDetails.locationId,
+                          physicalAddress: shopDetails.physicalAddress,
                           coordinates: shopDetails.coordinates,
                         }}
                         customerLocation={order.customerLocation}
@@ -609,7 +656,11 @@ export default function ShopOrdersPage() {
                     {status === "delivered" && (
                       <p className="flex items-center gap-2 text-xs font-medium text-emerald-700 dark:text-emerald-300">
                         <CheckCircle2 className="h-4 w-4" />
-                        {isPickup ? "Waiting for the customer to confirm the sale" : "Waiting for the customer to confirm receipt"}
+                        {isPickup
+                          ? "Sale recorded · waiting for the customer to confirm collection"
+                          : order.paymentMethod === "airtel_money"
+                            ? "Waiting for the customer to confirm receipt · the payment is released to you then"
+                            : "Waiting for the customer to confirm receipt"}
                       </p>
                     )}
                     {status === "completed" && (

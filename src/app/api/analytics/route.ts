@@ -16,20 +16,54 @@ export async function GET(request: NextRequest) {
     if (!shop) return NextResponse.json({ error: "Shop not found" }, { status: 404 });
     if (session.role !== "admin" && shop.ownerId !== session.id) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
 
-    const cacheKey = `analytics:v5:${shop.id}`;
+    const cacheKey = `analytics:v6:${shop.id}`;
     const { getCached, setCache } = await import("@/lib/cache");
     const cached = getCached(cacheKey);
     if (cached) return NextResponse.json(cached);
 
     const [products, orders, recentOrderDocs, recentSaleDocs, shopViewsCount] = await Promise.all([
-      prisma.product.findMany({ where: { shopId: shop.id }, select: { id: true, name: true, category: true, price: true, stock: true, isAvailable: true, soldCount: true, views: true, rating: true, reviews: true } }),
-      prisma.order.findMany({ where: { shopId: shop.id }, orderBy: { createdAt: "desc" }, include: { items: { include: { product: { select: { name: true, category: true } } } }, customer: { select: { firstName: true, lastName: true } } } }),
+      prisma.product.findMany({ where: { shopId: shop.id }, select: { id: true, name: true, category: true, price: true, costPrice: true, stock: true, isAvailable: true, soldCount: true, views: true, rating: true, reviews: true } }),
+      prisma.order.findMany({ where: { shopId: shop.id }, orderBy: { createdAt: "desc" }, include: { items: { include: { product: { select: { name: true, category: true, costPrice: true } } } }, customer: { select: { firstName: true, lastName: true } } } }),
       prisma.order.findMany({ where: { shopId: shop.id }, orderBy: { createdAt: "desc" }, take: 5, include: { items: { include: { product: { select: { name: true } } } }, customer: { select: { firstName: true, lastName: true } } } }),
-      prisma.order.findMany({ where: { shopId: shop.id, status: "Completed" }, orderBy: [{ saleRecordedAt: "desc" }, { createdAt: "desc" }], take: 10, include: { items: { include: { product: { select: { name: true } } } }, customer: { select: { firstName: true, lastName: true } } } }),
+      prisma.order.findMany({
+        where: {
+          shopId: shop.id,
+          OR: [
+            { status: "Completed" },
+            { status: "Delivered", paymentMethod: "Cash" },
+            { saleRecordedAt: { not: null } },
+          ],
+        },
+        orderBy: [{ saleRecordedAt: "desc" }, { createdAt: "desc" }],
+        take: 10,
+        include: { items: { include: { product: { select: { name: true } } } }, customer: { select: { firstName: true, lastName: true } } },
+      }),
       prisma.shopView.count({ where: { shopId: shop.id } }),
     ]);
-    const completed = orders.filter((order) => normalizeOrderStatus(order.status) === "completed");
+    // Cash counts once the goods change hands (`delivered`). Airtel Money sits in
+    // escrow until the customer confirms receipt (`completed`), so that is when
+    // it becomes the shop's money.
+    const completed = orders.filter((order) => {
+      const status = normalizeOrderStatus(order.status);
+      if (order.saleRecordedAt !== null) return true;
+      if (status === "completed") return true;
+      return status === "delivered" && order.paymentMethod !== "AirtelMoney";
+    });
     const totalRevenue = completed.reduce((sum, order) => sum + Number(order.total), 0);
+    // Profit compares what each item sold for with what the shop paid for it.
+    // Items without a cost price are left out instead of counting as pure profit.
+    const totalProfit = completed.reduce((sum, order) => {
+      const orderProfit = order.items.reduce((itemSum, item) => {
+        if (item.product.costPrice === null) return itemSum;
+        return itemSum + (Number(item.unitPrice) - Number(item.product.costPrice)) * item.quantity;
+      }, 0);
+      return sum + orderProfit;
+    }, 0);
+    // Capital is the money currently tied up in stock on the shelves.
+    const capital = products.reduce((sum, product) => {
+      if (product.costPrice === null) return sum;
+      return sum + Number(product.costPrice) * product.stock;
+    }, 0);
     const totalProducts = products.length;
     const totalViews = products.reduce((sum, product) => sum + product.views, 0);
     const totalStock = products.reduce((sum, product) => sum + product.stock, 0);
@@ -78,7 +112,10 @@ export async function GET(request: NextRequest) {
         totalProducts,
         totalViews,
         totalOrders: orders.length,
+        totalSales: completed.length,
         totalRevenue,
+        totalProfit: Math.round(totalProfit * 100) / 100,
+        capital: Math.round(capital * 100) / 100,
         avgOrderValue,
         conversionRate,
         totalStock,

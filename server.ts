@@ -38,7 +38,8 @@ app.prepare().then(() => {
     transports: ["websocket", "polling"],
     allowUpgrades: true,
     perMessageDeflate: false,
-    httpCompression: true,
+    // HTTP compression is on by default; engine.io types now only accept `false`
+    // or a zlib options object here, so we leave it unset.
     maxHttpBufferSize: 1e8, // 100MB for large file transfers
   });
 

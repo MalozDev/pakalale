@@ -6,12 +6,14 @@ import { usePathname } from "next/navigation";
 import { Settings, Bell } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useNotificationStore } from "@/store/notificationStore";
+import { useChatStore } from "@/store/chatStore";
 import { useNavScrollVisibility } from "@/hooks/useNavScrollVisibility";
 import { shopNavItems } from "@/components/ShopBottomNav";
 
 export default function ShopNav() {
   const pathname = usePathname();
   const unreadCount = useNotificationStore((s) => s.unreadCount);
+  const chatUnreadCount = useChatStore((s) => s.totalUnread);
   const navVisible = useNavScrollVisibility();
 
   // Settings and Notifications in top bar. The main sections show here on
@@ -46,6 +48,11 @@ export default function ShopNav() {
             >
               <item.icon className="h-4 w-4" />
               {item.label}
+              {item.id === "chat" && chatUnreadCount > 0 && (
+                <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-pink-500 px-1 text-[9px] font-bold text-white">
+                  {chatUnreadCount > 9 ? "9+" : chatUnreadCount}
+                </span>
+              )}
             </Link>
           ))}
         </nav>

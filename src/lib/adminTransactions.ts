@@ -51,6 +51,18 @@ export function getPendingTransactionStage(order: {
         party: "courier",
         reason: "A courier has not been assigned yet.",
       };
+    case "en_route":
+      return {
+        stage: "Customer started off",
+        party: "customer",
+        reason: "The customer is travelling to the shop to collect the order.",
+      };
+    case "arrived":
+      return {
+        stage: "Customer at the shop; handover pending",
+        party: "shop",
+        reason: "The shop has not marked the goods as handed over yet.",
+      };
     case "agent_assigned":
       return {
         stage: "Courier pickup in progress",

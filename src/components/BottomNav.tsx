@@ -5,6 +5,7 @@ import Link from "next/link";
 import { Home, MessageSquare, MapPin, Bell, Package } from "lucide-react";
 import { useAuthStore } from "@/store/authStore";
 import { useNotificationStore } from "@/store/notificationStore";
+import { useChatStore } from "@/store/chatStore";
 import { useCountPolling } from "@/hooks/useCountPolling";
 import { useNavScrollVisibility } from "@/hooks/useNavScrollVisibility";
 import { cn } from "@/lib/utils";
@@ -21,6 +22,7 @@ export default function BottomNav() {
   const pathname = usePathname();
   const { user } = useAuthStore();
   const globalUnreadCount = useNotificationStore((s) => s.unreadCount);
+  const chatUnreadCount = useChatStore((s) => s.totalUnread);
   const navVisible = useNavScrollVisibility();
 
   // Start polling for notification counts
@@ -46,7 +48,7 @@ export default function BottomNav() {
       <div className="flex items-center justify-around h-14 max-w-lg mx-auto">
         {navItems.map((item) => {
           const isActive = activeId === item.id;
-          const badgeCount = item.id === "alerts" ? globalUnreadCount : 0;
+          const badgeCount = item.id === "alerts" ? globalUnreadCount : item.id === "chat" ? chatUnreadCount : 0;
           return (
             <Link
               key={item.id}

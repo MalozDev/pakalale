@@ -56,7 +56,7 @@ export default function AddProductModal({
     name: "",
     description: "",
     price: "",
-    originalPrice: "",
+    costPrice: "",
     category: "Other",
     stock: "1",
     tags: "",
@@ -66,6 +66,10 @@ export default function AddProductModal({
   const { upload: uploadFile, uploading, progress: uploadProgress, error: uploadError } = useUpload({ folder: "pakalale/products" });
   const hasProductMedia = images.length > 0;
   const busyUploading = uploading || addingFiles;
+  const unitProfit =
+    form.price && form.costPrice && parseFloat(form.price) > 0
+      ? Math.round((parseFloat(form.price) - parseFloat(form.costPrice)) * 100) / 100
+      : null;
 
   const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
@@ -99,16 +103,9 @@ export default function AddProductModal({
         name: form.name.trim(),
         description: form.description.trim(),
         price: parseFloat(form.price),
-        originalPrice: form.originalPrice
-          ? parseFloat(form.originalPrice)
-          : undefined,
-        discount: form.originalPrice
-          ? Math.round(
-              ((parseFloat(form.originalPrice) - parseFloat(form.price)) /
-                parseFloat(form.originalPrice)) *
-                100
-            )
-          : undefined,
+        // What the shop paid for the item. It feeds the account book's profit
+        // figure; discounts come from promotion posts, never from this field.
+        costPrice: form.costPrice ? parseFloat(form.costPrice) : undefined,
         category: form.category,
         stock: parseInt(form.stock) || 0,
         isAvailable: parseInt(form.stock) > 0,
@@ -132,7 +129,7 @@ export default function AddProductModal({
         name: "",
         description: "",
         price: "",
-        originalPrice: "",
+        costPrice: "",
         category: "Other",
         stock: "1",
         tags: "",
@@ -234,10 +231,10 @@ export default function AddProductModal({
             />
           </div>
 
-          {/* Price & Original Price */}
+          {/* Selling price & what the shop paid for the stock */}
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-1.5">
-              <Label className="text-xs">Price (K) *</Label>
+              <Label className="text-xs">Selling price (K) *</Label>
               <Input
                 type="number"
                 placeholder="0"
@@ -249,18 +246,27 @@ export default function AddProductModal({
               />
             </div>
             <div className="space-y-1.5">
-              <Label className="text-xs">Original Price (K)</Label>
+              <Label className="text-xs">Cost price (K)</Label>
               <Input
                 type="number"
-                placeholder="Optional"
-                value={form.originalPrice}
+                placeholder="What you paid"
+                value={form.costPrice}
                 onChange={(e) =>
-                  setForm((p) => ({ ...p, originalPrice: e.target.value }))
+                  setForm((p) => ({ ...p, costPrice: e.target.value }))
                 }
                 min="0"
               />
             </div>
           </div>
+          <p className="-mt-2 text-[10px] text-muted-foreground">
+            The cost price is what you paid for the item. It is private and only used to work out
+            your profit and capital. Discounts come from promotion posts.
+          </p>
+          {unitProfit !== null && (
+            <p className="text-[11px] font-medium text-emerald-600">
+              Profit on each sale: K{unitProfit.toLocaleString()}
+            </p>
+          )}
 
           {/* Category & Stock */}
           <div className="grid grid-cols-2 gap-3">

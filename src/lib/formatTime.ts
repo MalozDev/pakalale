@@ -79,6 +79,38 @@ export function chatDayKey(timestamp: string | Date): string {
   return `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
 }
 
+export interface ChatDayGroup<T> {
+  key: string;
+  label: string;
+  /** Each message with its index in the flat, chronological list. */
+  entries: Array<{ message: T; index: number }>;
+}
+
+/**
+ * Split a chronological chat list into day sections. Each section owns its day
+ * label, so the label pins to the top of its own messages and the next day's
+ * label pushes it away -- no scroll tracking, and no size or position jump.
+ */
+export function groupMessagesByDay<T extends { timestamp: string | Date }>(
+  messages: T[]
+): ChatDayGroup<T>[] {
+  const groups: ChatDayGroup<T>[] = [];
+  messages.forEach((message, index) => {
+    const key = chatDayKey(message.timestamp);
+    const last = groups[groups.length - 1];
+    if (last && last.key === key) {
+      last.entries.push({ message, index });
+      return;
+    }
+    groups.push({
+      key,
+      label: formatChatDateDivider(message.timestamp),
+      entries: [{ message, index }],
+    });
+  });
+  return groups;
+}
+
 /**
  * Format last seen / last active time.
  * "Online", "Last seen 2m ago", "Last seen 3h ago", "Last seen yesterday"

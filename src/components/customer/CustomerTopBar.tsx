@@ -7,6 +7,7 @@ import { Bell, Heart, LayoutDashboard, LogOut, MessageSquare, Package, ShoppingC
 import { useHydrated } from "@/hooks/useHydrated";
 import { cartItemCount, useCartStore } from "@/store/cartStore";
 import { useNotificationStore } from "@/store/notificationStore";
+import { useChatStore } from "@/store/chatStore";
 import { useAuthStore } from "@/store/authStore";
 import { cn } from "@/lib/utils";
 
@@ -31,6 +32,7 @@ export default function CustomerTopBar() {
   const { user, logout } = useAuthStore();
   const cartCount = useCartStore((state) => cartItemCount(state.items));
   const unread = useNotificationStore((state) => state.unreadCount);
+  const chatUnread = useChatStore((state) => state.totalUnread);
 
   const isActive = (href: string, exact?: boolean) =>
     exact ? pathname === href : pathname === href || pathname.startsWith(`${href}/`);
@@ -58,6 +60,11 @@ export default function CustomerTopBar() {
             >
               <link.icon className="h-4 w-4" />
               {link.label}
+              {link.href === "/customer/chat" && chatUnread > 0 && (
+                <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-pink-500 px-1 text-[9px] font-bold text-white">
+                  {chatUnread > 9 ? "9+" : chatUnread}
+                </span>
+              )}
             </Link>
           ))}
         </nav>
