@@ -142,7 +142,7 @@ if [[ "$DOMAIN" != *.* ]] || [[ "$DOMAIN" == *"localhost"* ]]; then
   echo "  sudo certbot --nginx -d $DOMAIN"
 else
   echo -e "${YELLOW}🔒 Setting up SSL...${NC}"
-  sudo certbot --nginx -d "$DOMAIN" --non-interactive --agree-tos --email "admin@$DOMAIN"
+  sudo certbot --nginx -d "$DOMAIN" -d "www.$DOMAIN" --non-interactive --agree-tos --email "admin@$DOMAIN" --redirect
 fi
 
 # ============================================

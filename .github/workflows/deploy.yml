@@ -98,11 +98,11 @@ jobs:
             fi
 
             sudo docker run -d --name pakalale --restart unless-stopped \
-              -p 80:3000 --env-file .env pakalale:new
+              -p 127.0.0.1:3000:3000 --env-file .env pakalale:new
 
             # Health check: give the app up to 60s to answer on port 80
             for i in $(seq 1 30); do
-              if curl -fsS -o /dev/null --max-time 5 http://localhost/; then
+              if curl -fsS -o /dev/null --max-time 5 http://127.0.0.1:3000/; then
                 sudo docker image tag pakalale:new pakalale:latest
                 sudo docker image prune -f >/dev/null
                 echo "Deployed $(git rev-parse --short HEAD) - healthy"
