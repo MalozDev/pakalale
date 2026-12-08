@@ -83,6 +83,8 @@ export default function Feed({ authorId, afterComposer }: FeedProps) {
     refresh,
     toggleLike,
     prependPost,
+    updatePost,
+    removePost,
   } = useInfiniteFeed({ filter, authorId, userId: user?.id });
 
   const { data: shopsData } = useShops();
@@ -237,14 +239,15 @@ export default function Feed({ authorId, afterComposer }: FeedProps) {
     const input = document.createElement("input");
     input.type = "file";
     input.accept = "image/*,video/*";
+    input.multiple = true;
     input.onchange = async (e) => {
-      const file = (e.target as HTMLInputElement).files?.[0];
-      if (!file) return;
-      const isVideo = file.type.startsWith("video/");
-      const result = await uploadMedia(file);
-      if (result?.url) {
-        // Store video URLs with a prefix marker so we can render them differently
-        setPostMedia((prev) => [...prev, { url: result.url, type: isVideo ? "video" : "image" }]);
+      const files = Array.from((e.target as HTMLInputElement).files || []);
+      for (const file of files) {
+        const isVideo = file.type.startsWith("video/");
+        const result = await uploadMedia(file);
+        if (result?.url) {
+          setPostMedia((prev) => [...prev, { url: result.url, type: isVideo ? "video" : "image" }]);
+        }
       }
     };
     input.click();
@@ -559,7 +562,17 @@ export default function Feed({ authorId, afterComposer }: FeedProps) {
         ) : (
           <>
             {feedPosts.map((post) => (
-              <FeedPost key={post.id} post={post} onLike={handleLike} onShare={handleShare} onContactShop={handleContactShop} currentUserId={user?.id} currentUserRole={user?.role as "customer" | "shop_owner" | undefined} />
+              <FeedPost
+                key={post.id}
+                post={post}
+                onLike={handleLike}
+                onShare={handleShare}
+                onContactShop={handleContactShop}
+                onUpdate={updatePost}
+                onDelete={removePost}
+                currentUserId={user?.id}
+                currentUserRole={user?.role as "customer" | "shop_owner" | "admin" | undefined}
+              />
             ))}
 
             {/* Load more sentinel — IntersectionObserver targets this */}
@@ -593,7 +606,7 @@ export default function Feed({ authorId, afterComposer }: FeedProps) {
 
       {/* Create Post Dialog */}
       {createPostMounted && (
-      <Dialog open={showCreatePost} onOpenChange={setShowCreatePost}>
+      <Dialog open={showCreatePost} onOpenChange={handleCreatePostOpenChange}>
         <DialogContent className="flex max-h-[calc(100dvh-2rem)] w-[calc(100vw-2rem)] flex-col overflow-hidden p-0 sm:max-w-md">
             <DialogHeader className="shrink-0 border-b border-border p-3"><DialogTitle className="text-sm font-bold">{isShopOwner ? "Promote your business" : "Post what you’re looking for"}</DialogTitle></DialogHeader>
           <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">

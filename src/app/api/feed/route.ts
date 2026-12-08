@@ -84,7 +84,7 @@ export async function GET(request: NextRequest) {
         : null;
       return {
         id: post.id,
-        content: post.content.length > 500 ? `${post.content.slice(0, 500)}...` : post.content,
+        content: post.content,
         images: post.imagesUrl,
         authorId: post.authorId,
         author: { id: post.author.id, name: authorName || "Pakalale user", avatar: ownerShop?.profileImageUrl || post.author.avatarUrl, role: post.author.role === "ShopOwner" ? "shop_owner" : post.author.role.toLowerCase(), shopId: ownerShop?.id || null, shopLocationId: ownerShop?.locationId || null, isShopVerified: ownerShop?.status === "Verified" },
@@ -241,9 +241,118 @@ export async function PUT(request: NextRequest) {
       invalidateCache("feed:");
       return NextResponse.json({ ended: true });
     }
+    if (action === "edit" || action === "update") {
+      if (post.authorId !== session.id && session.role !== "admin") {
+        return NextResponse.json({ error: "You can only edit your own posts" }, { status: 403 });
+      }
+      const nextContent = typeof body.content === "string" ? body.content.trim() : "";
+      if (!nextContent) {
+        return NextResponse.json({ error: "Post content is required" }, { status: 400 });
+      }
+      const nextImages = Array.isArray(body.images)
+        ? body.images.filter((image: unknown): image is string => typeof image === "string")
+        : undefined;
+      let nextLocationId: string | null | undefined;
+      if (body.locationId === null || body.locationId === "") {
+        nextLocationId = null;
+      } else if (typeof body.locationId === "string" && body.locationId.trim()) {
+        const loc = await prisma.location.findFirst({
+          where: { OR: [{ slug: body.locationId.trim() }, ...(UUID_PATTERN.test(body.locationId.trim()) ? [{ id: body.locationId.trim() }] : [])] },
+          select: { id: true },
+        });
+        nextLocationId = loc?.id ?? undefined;
+      }
+
+      const updated = await prisma.feedPost.update({
+        where: { id },
+        data: {
+          content: nextContent,
+          ...(nextImages !== undefined ? { imagesUrl: nextImages } : {}),
+          ...(nextLocationId !== undefined ? { locationId: nextLocationId } : {}),
+        },
+        include: { location: { select: { slug: true } } },
+      });
+      invalidateCache("feed:");
+      return NextResponse.json({
+        post: {
+          id: updated.id,
+          content: updated.content,
+          images: updated.imagesUrl,
+          locationId: updated.location?.slug || updated.locationId || undefined,
+          updatedAt: updated.updatedAt,
+        },
+      });
+    }
+    if (action === "edit_comment") {
+      if (typeof commentId !== "string" || !UUID_PATTERN.test(commentId)) {
+        return NextResponse.json({ error: "Comment ID is required" }, { status: 400 });
+      }
+      const target = await prisma.feedComment.findFirst({ where: { id: commentId, postId: id } });
+      if (!target) return NextResponse.json({ error: "Comment not found" }, { status: 404 });
+      if (target.authorId !== session.id && session.role !== "admin") {
+        return NextResponse.json({ error: "You can only edit your own comments" }, { status: 403 });
+      }
+      const nextContent = typeof body.content === "string" ? body.content.trim() : "";
+      if (!nextContent) return NextResponse.json({ error: "Comment is required" }, { status: 400 });
+      if (nextContent.length > 1000) return NextResponse.json({ error: "Comments can be up to 1000 characters" }, { status: 400 });
+      const updated = await prisma.feedComment.update({
+        where: { id: commentId },
+        data: { content: nextContent },
+      });
+      invalidateCache("feed:");
+      return NextResponse.json({ comment: { id: updated.id, content: updated.content } });
+    }
+    if (action === "delete_comment") {
+      if (typeof commentId !== "string" || !UUID_PATTERN.test(commentId)) {
+        return NextResponse.json({ error: "Comment ID is required" }, { status: 400 });
+      }
+      const target = await prisma.feedComment.findFirst({ where: { id: commentId, postId: id } });
+      if (!target) return NextResponse.json({ error: "Comment not found" }, { status: 404 });
+      if (target.authorId !== session.id && post.authorId !== session.id && session.role !== "admin") {
+        return NextResponse.json({ error: "You cannot delete this comment" }, { status: 403 });
+      }
+      const remainingCount = await prisma.$transaction(async (tx) => {
+        await tx.feedComment.delete({ where: { id: commentId } });
+        const count = await tx.feedComment.count({ where: { postId: id } });
+        await tx.feedPost.update({ where: { id }, data: { commentsCount: count } });
+        return count;
+      });
+      invalidateCache("feed:");
+      return NextResponse.json({ deleted: true, commentId, commentsCount: remainingCount });
+    }
     return NextResponse.json({ error: "Invalid action" }, { status: 400 });
   } catch (error) {
     console.error("Feed PUT error:", error);
     return NextResponse.json({ error: "Failed to update post" }, { status: 500 });
+  }
+}
+
+export async function DELETE(request: NextRequest) {
+  try {
+    const session = await getSessionUser(request);
+    if (!session) return NextResponse.json({ error: "Please sign in" }, { status: 401 });
+
+    const { searchParams } = new URL(request.url);
+    let id = searchParams.get("id");
+    if (!id) {
+      const body = await request.json().catch(() => null);
+      id = typeof body?.id === "string" ? body.id : null;
+    }
+    if (!id || !UUID_PATTERN.test(id)) {
+      return NextResponse.json({ error: "Post ID is required" }, { status: 400 });
+    }
+
+    const post = await prisma.feedPost.findUnique({ where: { id }, select: { id: true, authorId: true } });
+    if (!post) return NextResponse.json({ error: "Post not found" }, { status: 404 });
+    if (post.authorId !== session.id && session.role !== "admin") {
+      return NextResponse.json({ error: "You can only delete your own posts" }, { status: 403 });
+    }
+
+    await prisma.feedPost.delete({ where: { id } });
+    invalidateCache("feed:");
+    return NextResponse.json({ deleted: true, id });
+  } catch (error) {
+    console.error("Feed DELETE error:", error);
+    return NextResponse.json({ error: "Failed to delete post" }, { status: 500 });
   }
 }

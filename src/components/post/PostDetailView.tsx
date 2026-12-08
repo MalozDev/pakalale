@@ -8,9 +8,12 @@ import {
   Heart,
   Loader2,
   MessageCircle,
+  MoreHorizontal,
+  Pencil,
   Send,
   Share2,
   ShoppingBag,
+  Trash2,
   X,
 } from "lucide-react";
 import toast from "react-hot-toast";
@@ -18,15 +21,26 @@ import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import MarketplaceImage from "@/components/MarketplaceImage";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import VerifiedBadge from "@/components/VerifiedBadge";
 import PostMedia from "@/components/post/PostMedia";
 import CommentThread from "@/components/post/CommentThread";
+import EditPostDialog from "@/components/post/EditPostDialog";
 import { useAuthStore } from "@/store/authStore";
 import { cn } from "@/lib/utils";
 import { formatTimeAgo } from "@/lib/formatTime";
 import { formatKwacha } from "@/lib/product";
 import {
   addFeedComment,
+  deleteFeedComment,
+  deleteFeedPost,
+  editFeedComment,
   likeFeedPost,
   reactToFeedComment,
   useFeedPostDetail,
@@ -49,6 +63,8 @@ export default function PostDetailView({ postId }: PostDetailViewProps) {
   const [replyingTo, setReplyingTo] = useState<{ id: string; name: string } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [pendingReaction, setPendingReaction] = useState<string | null>(null);
+  const [editOpen, setEditOpen] = useState(false);
+  const [deletingPost, setDeletingPost] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
 
   // Deep link from a comment/reply notification: /post/:id?comment=:commentId
@@ -261,6 +277,61 @@ export default function PostDetailView({ postId }: PostDetailViewProps) {
     }).catch(() => {});
   };
 
+  const handleDeletePost = async () => {
+    if (!post || !window.confirm("Delete this post? This action cannot be undone.")) return;
+    setDeletingPost(true);
+    try {
+      await deleteFeedPost(post.id);
+      toast.success("Post deleted");
+      goBack();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Couldn't delete post");
+    } finally {
+      setDeletingPost(false);
+    }
+  };
+
+  const handleEditComment = async (commentId: string, content: string) => {
+    if (!post) return;
+    try {
+      await editFeedComment(post.id, commentId, content);
+      setPost((prev) =>
+        prev
+          ? {
+              ...prev,
+              comments: prev.comments.map((c) => (c.id === commentId ? { ...c, content } : c)),
+            }
+          : prev
+      );
+      toast.success("Comment updated");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Couldn't update comment");
+      throw e;
+    }
+  };
+
+  const handleDeleteComment = async (commentId: string) => {
+    if (!post) return;
+    try {
+      const result = await deleteFeedComment(post.id, commentId);
+      setPost((prev) =>
+        prev
+          ? {
+              ...prev,
+              comments: prev.comments.filter((c) => c.id !== commentId && c.parentId !== commentId),
+              commentsCount:
+                typeof result?.commentsCount === "number"
+                  ? result.commentsCount
+                  : Math.max(0, prev.commentsCount - 1),
+            }
+          : prev
+      );
+      toast.success("Comment deleted");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Couldn't delete comment");
+    }
+  };
+
   const header = (
     <header className={cn(
       "sticky top-0 z-40 border-b border-border bg-background/95 backdrop-blur transition-transform duration-300",
@@ -365,6 +436,29 @@ export default function PostDetailView({ postId }: PostDetailViewProps) {
               </div>
               <p className="mt-0.5 text-[11px] text-muted-foreground">{formatTimeAgo(post.createdAt)}</p>
             </div>
+
+            {Boolean(user?.id && (post.authorId === user.id || post.author?.id === user.id || user.role === "admin")) && (
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  aria-label="Post options"
+                  disabled={deletingPost}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+                >
+                  {deletingPost ? <Loader2 className="h-4 w-4 animate-spin" /> : <MoreHorizontal className="h-4 w-4" />}
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-40">
+                  <DropdownMenuItem onClick={() => setEditOpen(true)}>
+                    <Pencil className="mr-2 h-3.5 w-3.5" />
+                    Edit post
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem variant="destructive" onClick={handleDeletePost}>
+                    <Trash2 className="mr-2 h-3.5 w-3.5" />
+                    Delete post
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
           </div>
 
           {/* Content */}
@@ -476,9 +570,13 @@ export default function PostDetailView({ postId }: PostDetailViewProps) {
                   comment={comment}
                   replies={repliesByComment.get(comment.id) || []}
                   currentUserId={user?.id}
+                  postAuthorId={post.authorId}
+                  currentUserRole={user?.role}
                   profileHref={profileHref}
                   onReact={handleReact}
                   onReply={focusComposer}
+                  onEdit={handleEditComment}
+                  onDelete={handleDeleteComment}
                   pendingReaction={pendingReaction}
                   highlightedId={highlightedId}
                 />
@@ -553,6 +651,14 @@ export default function PostDetailView({ postId }: PostDetailViewProps) {
           </div>
         </div>
       </div>
+      {post && Boolean(user?.id && (post.authorId === user.id || post.author?.id === user.id || user.role === "admin")) && (
+        <EditPostDialog
+          open={editOpen}
+          onOpenChange={setEditOpen}
+          post={post}
+          onSaved={(updated) => setPost((prev) => (prev ? { ...prev, ...updated } : prev))}
+        />
+      )}
     </div>
   );
 }

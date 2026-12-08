@@ -5,19 +5,29 @@ import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import {
   MapPin, Store, Calendar, Loader2, ShoppingBag, Star,
-  MessageCircle, Heart, Package, Image as ImageIcon
+  MessageCircle, Heart, Package, Image as ImageIcon,
+  MoreHorizontal, Pencil, Trash2
 } from "lucide-react";
+import toast from "react-hot-toast";
 import { Card, CardContent } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import VerifiedBadge from "@/components/VerifiedBadge";
 import ImageViewerModal from "@/components/ImageViewerModal";
 import ImageWithFallback from "@/components/ImageWithFallback";
 import MediaCollage from "@/components/MediaCollage";
+import EditPostDialog from "@/components/post/EditPostDialog";
 import { useAuthStore } from "@/store/authStore";
-import { createChat } from "@/hooks/useApi";
+import { createChat, deleteFeedPost } from "@/hooks/useApi";
 import { formatTimeAgo } from "@/lib/formatTime";
 import { DEFAULT_SHOP_COVER } from "@/lib/placeholders";
 
@@ -88,6 +98,20 @@ export default function ShopProfilePage() {
   const [viewerOpen, setViewerOpen] = useState(false);
   const [viewerImages, setViewerImages] = useState<string[]>([]);
   const [viewerIndex, setViewerIndex] = useState(0);
+  const [editingPost, setEditingPost] = useState<UserPost | null>(null);
+
+  const canManagePosts = Boolean(currentUser?.id && (currentUser.id === userId || currentUser.role === "admin"));
+
+  const handleDeleteProfilePost = async (postId: string) => {
+    if (!window.confirm("Delete this post? This action cannot be undone.")) return;
+    try {
+      await deleteFeedPost(postId);
+      setPosts((prev) => prev.filter((p) => p.id !== postId));
+      toast.success("Post deleted");
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Couldn't delete post");
+    }
+  };
 
   useEffect(() => {
     if (!userId) return;
@@ -338,7 +362,30 @@ export default function ShopProfilePage() {
               {posts.map((post) => (
                 <Card key={post.id} className="bg-card border-border overflow-hidden">
                   <div className="p-3 sm:p-4">
-                    <p className="text-sm leading-relaxed whitespace-pre-wrap">{post.content}</p>
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="text-sm leading-relaxed whitespace-pre-wrap break-words flex-1">{post.content}</p>
+                      {canManagePosts && (
+                        <DropdownMenu>
+                          <DropdownMenuTrigger
+                            aria-label="Post options"
+                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-muted-foreground hover:bg-muted hover:text-foreground"
+                          >
+                            <MoreHorizontal className="h-4 w-4" />
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end" className="w-36">
+                            <DropdownMenuItem onClick={() => setEditingPost(post)}>
+                              <Pencil className="mr-2 h-3.5 w-3.5" />
+                              Edit post
+                            </DropdownMenuItem>
+                            <DropdownMenuSeparator />
+                            <DropdownMenuItem variant="destructive" onClick={() => handleDeleteProfilePost(post.id)}>
+                              <Trash2 className="mr-2 h-3.5 w-3.5" />
+                              Delete post
+                            </DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      )}
+                    </div>
                     {post.images && post.images.length > 0 && (
                       <MediaCollage
                         items={post.images}
@@ -364,6 +411,18 @@ export default function ShopProfilePage() {
       </div>
 
       <ImageViewerModal isOpen={viewerOpen} onClose={() => setViewerOpen(false)} images={viewerImages} initialIndex={viewerIndex} alt="Post image" />
+      {editingPost && (
+        <EditPostDialog
+          open={Boolean(editingPost)}
+          onOpenChange={(open) => { if (!open) setEditingPost(null); }}
+          post={editingPost}
+          onSaved={(updated) =>
+            setPosts((prev) =>
+              prev.map((p) => (p.id === editingPost.id ? { ...p, ...updated } : p))
+            )
+          }
+        />
+      )}
     </div>
   );
 }

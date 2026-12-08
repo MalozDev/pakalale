@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
+import { getSessionUser } from "@/lib/session";
+import { invalidateCache } from "@/lib/cache";
 
 interface Person { id: string; name: string; avatar?: string; role: string; isShopVerified?: boolean }
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -101,5 +103,95 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
   } catch (error) {
     console.error("Feed post GET error:", error);
     return NextResponse.json({ error: "Failed to load post" }, { status: 500 });
+  }
+}
+
+async function handleUpdatePost(request: NextRequest, { params }: { params: Promise<{ postId: string }> }) {
+  try {
+    const session = await getSessionUser(request);
+    if (!session) return NextResponse.json({ error: "Please sign in" }, { status: 401 });
+
+    const { postId } = await params;
+    if (!UUID_PATTERN.test(postId)) return NextResponse.json({ error: "Post not found" }, { status: 404 });
+
+    const existing = await prisma.feedPost.findUnique({ where: { id: postId }, select: { id: true, authorId: true } });
+    if (!existing) return NextResponse.json({ error: "Post not found" }, { status: 404 });
+    if (existing.authorId !== session.id && session.role !== "admin") {
+      return NextResponse.json({ error: "You can only edit your own posts" }, { status: 403 });
+    }
+
+    const body = await request.json();
+    const content = typeof body.content === "string" ? body.content.trim() : "";
+    if (!content) return NextResponse.json({ error: "Post content is required" }, { status: 400 });
+
+    const imagesUrl = Array.isArray(body.images)
+      ? body.images.filter((image: unknown): image is string => typeof image === "string")
+      : undefined;
+
+    let locationId: string | null | undefined;
+    if (body.locationId === null || body.locationId === "") {
+      locationId = null;
+    } else if (typeof body.locationId === "string" && body.locationId.trim()) {
+      const loc = await prisma.location.findFirst({
+        where: { OR: [{ slug: body.locationId.trim() }, ...(UUID_PATTERN.test(body.locationId.trim()) ? [{ id: body.locationId.trim() }] : [])] },
+        select: { id: true },
+      });
+      locationId = loc?.id ?? undefined;
+    }
+
+    const updated = await prisma.feedPost.update({
+      where: { id: postId },
+      data: {
+        content,
+        ...(imagesUrl !== undefined ? { imagesUrl } : {}),
+        ...(locationId !== undefined ? { locationId } : {}),
+      },
+      include: { location: { select: { slug: true } } },
+    });
+
+    invalidateCache("feed:");
+    return NextResponse.json({
+      post: {
+        id: updated.id,
+        content: updated.content,
+        images: updated.imagesUrl,
+        locationId: updated.location?.slug || updated.locationId || undefined,
+        updatedAt: updated.updatedAt,
+      },
+    });
+  } catch (error) {
+    console.error("Feed post PATCH error:", error);
+    return NextResponse.json({ error: "Failed to update post" }, { status: 500 });
+  }
+}
+
+export async function PATCH(request: NextRequest, context: { params: Promise<{ postId: string }> }) {
+  return handleUpdatePost(request, context);
+}
+
+export async function PUT(request: NextRequest, context: { params: Promise<{ postId: string }> }) {
+  return handleUpdatePost(request, context);
+}
+
+export async function DELETE(request: NextRequest, { params }: { params: Promise<{ postId: string }> }) {
+  try {
+    const session = await getSessionUser(request);
+    if (!session) return NextResponse.json({ error: "Please sign in" }, { status: 401 });
+
+    const { postId } = await params;
+    if (!UUID_PATTERN.test(postId)) return NextResponse.json({ error: "Post not found" }, { status: 404 });
+
+    const existing = await prisma.feedPost.findUnique({ where: { id: postId }, select: { id: true, authorId: true } });
+    if (!existing) return NextResponse.json({ error: "Post not found" }, { status: 404 });
+    if (existing.authorId !== session.id && session.role !== "admin") {
+      return NextResponse.json({ error: "You can only delete your own posts" }, { status: 403 });
+    }
+
+    await prisma.feedPost.delete({ where: { id: postId } });
+    invalidateCache("feed:");
+    return NextResponse.json({ deleted: true, id: postId });
+  } catch (error) {
+    console.error("Feed post DELETE error:", error);
+    return NextResponse.json({ error: "Failed to delete post" }, { status: 500 });
   }
 }

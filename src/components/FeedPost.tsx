@@ -2,22 +2,42 @@
 
 import { useState, useRef, useEffect } from "react";
 import { useRouter } from "next/navigation";
-import { Heart, MessageSquare, Share, ShoppingBag, ShoppingCart, MapPin, Clock, CheckCircle, Phone, Loader2 } from "lucide-react";
+import {
+  Heart,
+  MessageSquare,
+  Share,
+  ShoppingBag,
+  ShoppingCart,
+  MapPin,
+  Clock,
+  Loader2,
+  MoreHorizontal,
+  Pencil,
+  Trash2,
+} from "lucide-react";
 import toast from "react-hot-toast";
 import { toastAddedToCart, toastProductUnavailable } from "@/lib/toast";
-import { Card, CardContent } from "@/components/ui/card";
+import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import MarketplaceImage from "@/components/MarketplaceImage";
 import { Badge } from "@/components/ui/badge";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import ContactModal from "./ContactModal";
 import ImageViewerModal from "./ImageViewerModal";
 import MediaCollage from "./MediaCollage";
+import EditPostDialog from "./post/EditPostDialog";
 import VerifiedBadge from "./VerifiedBadge";
 import { cn } from "@/lib/utils";
 import { formatTimeAgo } from "@/lib/formatTime";
 import { rememberFeedPosition } from "@/lib/scrollMemory";
-import { type FeedPostData, type ProductData } from "@/hooks/useApi";
+import { deleteFeedPost, type FeedPostData, type ProductData } from "@/hooks/useApi";
 import { useCartStore } from "@/store/cartStore";
 import { useWishlistStore } from "@/store/wishlistStore";
 import { useHydrated } from "@/hooks/useHydrated";
@@ -39,8 +59,10 @@ interface FeedPostProps {
   onLike: (postId: string) => void;
   onShare: (postId: string) => void;
   onContactShop: (shopOwnerId: string) => void;
+  onUpdate?: (postId: string, patch: Partial<FeedPostData>) => void;
+  onDelete?: (postId: string) => void;
   currentUserId?: string;
-  currentUserRole?: "customer" | "shop_owner";
+  currentUserRole?: "customer" | "shop_owner" | "admin";
 }
 
 export default function FeedPost({
@@ -48,6 +70,8 @@ export default function FeedPost({
   onLike,
   onShare,
   onContactShop,
+  onUpdate,
+  onDelete,
   currentUserId,
   currentUserRole,
 }: FeedPostProps) {
@@ -60,21 +84,21 @@ export default function FeedPost({
   // Persisted wishlist is only readable after hydration; avoid a blank flash of unsaved hearts.
   const saved = hydrated && savedInStore;
   const toggleSaved = useWishlistStore((state) => state.toggle);
-  const [imageIndex, setImageIndex] = useState(0);
   const [showContactModal, setShowContactModal] = useState(false);
   const [likeAnimating, setLikeAnimating] = useState(false);
   const [viewerOpen, setViewerOpen] = useState(false);
   const [viewerIndex, setViewerIndex] = useState(0);
+  const [editOpen, setEditOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [expandedText, setExpandedText] = useState(false);
   // Lazy-mount flags: only render modals after first open
   const [contactMounted, setContactMounted] = useState(false);
-
-  // Determine profile path based on user role
-  const profileBase = currentUserRole === "shop_owner" ? "/shop/profile" : "/customer/profile";
   const [viewerMounted, setViewerMounted] = useState(false);
 
-  // Video auto-play when in viewport
+  const profileBase = currentUserRole === "shop_owner" ? "/shop/profile" : "/customer/profile";
+
+  // Single-video auto-play when in viewport
   const videoRef = useRef<HTMLVideoElement>(null);
-  const postRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -95,10 +119,13 @@ export default function FeedPost({
   const isLiked = currentUserId ? (post.likedBy || []).includes(currentUserId) : false;
   const [promotionEnded, setPromotionEnded] = useState(false);
   const [endingPromotion, setEndingPromotion] = useState(false);
-  // Promotion pricing lives on the post, so ending the promotion puts the post
-  // (and checkout, which reads the same post) back to the normal price.
   const hasPromotionPricing = !promotionEnded && (post.isPromotion || post.postType === "promotion");
-  const ownsPost = Boolean(currentUserId && post.author?.id === currentUserId);
+  const ownsPost = Boolean(currentUserId && (post.author?.id === currentUserId || post.authorId === currentUserId));
+  const canModifyPost = ownsPost || currentUserRole === "admin";
+  const isEdited =
+    post.updatedAt &&
+    post.createdAt &&
+    new Date(post.updatedAt).getTime() - new Date(post.createdAt).getTime() > 5000;
 
   const handleEndPromotion = async () => {
     if (!window.confirm("End this promotion and go back to your normal price?")) return;
@@ -120,14 +147,26 @@ export default function FeedPost({
     }
   };
 
+  const handleDeletePost = async () => {
+    if (!window.confirm("Delete this post? This action cannot be undone.")) return;
+    setDeleting(true);
+    try {
+      await deleteFeedPost(post.id);
+      toast.success("Post deleted");
+      onDelete?.(post.id);
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "Couldn't delete post");
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   const handleLike = () => {
     setLikeAnimating(true);
     setTimeout(() => setLikeAnimating(false), 400);
     onLike(post.id);
   };
 
-  // Comments live on their own full page, so the card only links to it.
-  // Remember the feed position first so Back returns to the same screen.
   const openComments = () => {
     if (!currentUserId) {
       router.push("/login");
@@ -146,8 +185,6 @@ export default function FeedPost({
     router.push(`/post/${post.id}/${kind}`);
   };
 
-  // Feed posts carry only the basics of a product, so this is the shape both
-  // the cart and saved items work with.
   const shopId = post.product?.shopId || post.author?.shopId || post.author?.id || "";
   const saveableProduct: ProductData | null = post.product
     ? {
@@ -182,13 +219,15 @@ export default function FeedPost({
       image: post.product.image || undefined,
       price: post.product.price,
       originalPrice: hasPromotionPricing ? post.product.originalPrice : undefined,
-      // The feed does not track stock; checkout re-checks it with the server.
       stock: 99,
       shopId,
       shopName: post.author?.name,
     });
     toastAddedToCart(post.product.name);
   };
+
+  const longContent = post.content.length > 420;
+  const visibleContent = longContent && !expandedText ? `${post.content.slice(0, 420)}...` : post.content;
 
   return (
     <Card className="bg-card border-border overflow-hidden">
@@ -226,13 +265,12 @@ export default function FeedPost({
               {post.author?.role === "shop_owner" && (
                 <Badge variant="secondary" className="text-[10px] h-5 bg-primary/10 text-brand">Shop</Badge>
               )}
-              {post.author?.isShopVerified && (
-                <VerifiedBadge size="sm" />
-              )}
+              {post.author?.isShopVerified && <VerifiedBadge size="sm" />}
             </div>
             <div className="flex items-center gap-1 text-[11px] text-muted-foreground mt-0.5 flex-wrap">
               <Clock className="h-3 w-3 shrink-0" />
               <span>{formatTimeAgo(post.createdAt)}</span>
+              {isEdited && <span className="text-[10px] opacity-80">· Edited</span>}
               {post.locationId && (
                 <>
                   <span className="hidden sm:inline">·</span>
@@ -243,19 +281,58 @@ export default function FeedPost({
             </div>
           </div>
 
-          {/* Promo badge top-right */}
-          {(post.isPromotion || post.postType === "product_arrival" || post.postType === "shop_announcement") && (
-            <div className="flex items-center gap-1 shrink-0 bg-emerald-500/10 px-2 py-0.5 rounded-full">
-              <span className="text-sm">{post.postType === "product_arrival" ? "✦" : post.postType === "shop_announcement" ? "★" : "🔥"}</span>
-              <span className="text-[10px] font-semibold text-emerald-500">{post.postType === "product_arrival" ? "New arrival" : post.postType === "shop_announcement" ? "Featured" : "Price drop"}</span>
-            </div>
-          )}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {(post.isPromotion || post.postType === "product_arrival" || post.postType === "shop_announcement") && (
+              <div className="flex items-center gap-1 bg-emerald-500/10 px-2 py-0.5 rounded-full">
+                <span className="text-sm">{post.postType === "product_arrival" ? "✦" : post.postType === "shop_announcement" ? "★" : "🔥"}</span>
+                <span className="text-[10px] font-semibold text-emerald-500">
+                  {post.postType === "product_arrival" ? "New arrival" : post.postType === "shop_announcement" ? "Featured" : "Price drop"}
+                </span>
+              </div>
+            )}
+
+            {canModifyPost && (
+              <DropdownMenu>
+                <DropdownMenuTrigger
+                  aria-label="Post options"
+                  disabled={deleting}
+                  className="flex h-8 w-8 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-50"
+                >
+                  {deleting ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <MoreHorizontal className="h-4 w-4" />
+                  )}
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-40">
+                  <DropdownMenuItem onClick={() => setEditOpen(true)}>
+                    <Pencil className="mr-2 h-3.5 w-3.5" />
+                    Edit post
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem variant="destructive" onClick={handleDeletePost}>
+                    <Trash2 className="mr-2 h-3.5 w-3.5" />
+                    Delete post
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+          </div>
         </div>
       </div>
 
       {/* Content */}
       <div className="p-3 sm:p-4">
-        <p className="text-sm leading-relaxed whitespace-pre-wrap">{post.content}</p>
+        <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">{visibleContent}</p>
+        {longContent && (
+          <button
+            type="button"
+            onClick={() => setExpandedText((prev) => !prev)}
+            className="mt-1 text-xs font-semibold text-brand hover:underline"
+          >
+            {expandedText ? "See less" : "See more"}
+          </button>
+        )}
 
         {post.product && (
           <div className="mt-3 bg-muted/50 rounded-lg p-3 border border-border">
@@ -314,23 +391,27 @@ export default function FeedPost({
 
         {post.images && post.images.length > 0 && (
           <div className="mt-3">
-            {post.images.length === 1 ? (
-              <div
-                className="relative w-full bg-muted rounded-lg overflow-hidden cursor-pointer"
-                onClick={() => { setViewerMounted(true); setViewerIndex(0); setViewerOpen(true); }}
-              >
-                {isVideoUrl(post.images[0]) ? (
-                  <video ref={videoRef} src={post.images[0]} className="w-full max-h-[60vh] object-contain" controls playsInline preload="metadata" />
-                ) : (
-                  <MarketplaceImage src={post.images[0]} alt="Post image" className="w-full" />
-                )}
+            {post.images.length === 1 && isVideoUrl(post.images[0]) ? (
+              <div className="relative w-full overflow-hidden rounded-xl border border-border/50 bg-black">
+                <video
+                  ref={videoRef}
+                  src={post.images[0]}
+                  className="block w-full max-h-[62vh] object-contain"
+                  controls
+                  playsInline
+                  preload="metadata"
+                />
               </div>
             ) : (
               <MediaCollage
                 items={post.images}
                 alt="Post image"
-                maxHeightVh={60}
-                onSelect={(index) => { setViewerMounted(true); setViewerIndex(index); setViewerOpen(true); }}
+                maxHeightVh={62}
+                onSelect={(index) => {
+                  setViewerMounted(true);
+                  setViewerIndex(index);
+                  setViewerOpen(true);
+                }}
               />
             )}
           </div>
@@ -401,8 +482,6 @@ export default function FeedPost({
             <Share className="h-3.5 w-3.5 mr-0.5" />
             Share
           </Button>
-          {/* Products on a shop post go straight to the cart; checkout asks
-              visitors to sign up only when they are ready to order. */}
           {post.product && post.author?.role === "shop_owner" && post.author?.id !== currentUserId && currentUserRole !== "shop_owner" && (
             <Button
               size="sm"
@@ -426,11 +505,13 @@ export default function FeedPost({
             name: post.author?.name || "Unknown",
             role: post.author?.role || "customer",
           }}
-          onMessageClick={() => { setShowContactModal(false); onContactShop(post.author?.id || ""); }}
+          onMessageClick={() => {
+            setShowContactModal(false);
+            onContactShop(post.author?.id || "");
+          }}
         />
       )}
 
-      {/* Image Viewer */}
       {viewerMounted && post.images && post.images.length > 0 && (
         <ImageViewerModal
           isOpen={viewerOpen}
@@ -438,6 +519,15 @@ export default function FeedPost({
           images={post.images}
           initialIndex={viewerIndex}
           alt="Post image"
+        />
+      )}
+
+      {canModifyPost && (
+        <EditPostDialog
+          open={editOpen}
+          onOpenChange={setEditOpen}
+          post={post}
+          onSaved={(updated) => onUpdate?.(post.id, updated)}
         />
       )}
     </Card>

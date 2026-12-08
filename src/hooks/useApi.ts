@@ -555,6 +555,16 @@ export function useInfiniteFeed(params?: {
     setPosts((prev) => [post, ...prev]);
   }, []);
 
+  const updatePost = useCallback((postId: string, patch: Partial<FeedPostData>) => {
+    setPosts((prev) =>
+      prev.map((p) => (p.id === postId ? { ...p, ...patch } : p))
+    );
+  }, []);
+
+  const removePost = useCallback((postId: string) => {
+    setPosts((prev) => prev.filter((p) => p.id !== postId));
+  }, []);
+
   return {
     posts,
     loading,
@@ -566,6 +576,8 @@ export function useInfiniteFeed(params?: {
     toggleLike,
     addComment,
     prependPost,
+    updatePost,
+    removePost,
   };
 }
 
@@ -618,6 +630,55 @@ export async function createFeedPost(data: Record<string, unknown>) {
   const result = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(result?.error || "Failed to create post");
   // Shop profile and location pages read the feed through this cache.
+  invalidateClientCache("/api/feed");
+  return result;
+}
+
+export async function updateFeedPost(
+  postId: string,
+  data: { content: string; images?: string[]; locationId?: string | null }
+) {
+  const res = await fetch(`/api/feed/${encodeURIComponent(postId)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data),
+  });
+  const result = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(result?.error || "Failed to update post");
+  invalidateClientCache("/api/feed");
+  return result;
+}
+
+export async function deleteFeedPost(postId: string) {
+  const res = await fetch(`/api/feed/${encodeURIComponent(postId)}`, {
+    method: "DELETE",
+  });
+  const result = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(result?.error || "Failed to delete post");
+  invalidateClientCache("/api/feed");
+  return result;
+}
+
+export async function editFeedComment(postId: string, commentId: string, content: string) {
+  const res = await fetch("/api/feed", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: postId, action: "edit_comment", commentId, content }),
+  });
+  const result = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(result?.error || "Failed to update comment");
+  invalidateClientCache("/api/feed");
+  return result;
+}
+
+export async function deleteFeedComment(postId: string, commentId: string) {
+  const res = await fetch("/api/feed", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: postId, action: "delete_comment", commentId }),
+  });
+  const result = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(result?.error || "Failed to delete comment");
   invalidateClientCache("/api/feed");
   return result;
 }
