@@ -1,11 +1,7 @@
 import { NotificationType } from "@prisma/client";
 import { prisma } from "@/lib/prisma";
 import { invalidateCache } from "@/lib/cache";
-
-/** Minimal shape of the Socket.IO server exposed by server.ts on globalThis. */
-type IoLike = {
-  to: (room: string) => { emit: (event: string, payload: unknown) => unknown };
-};
+import { broadcastToUser } from "@/lib/realtime/server";
 
 const NOTIFICATION_TYPE_FROM_API: Record<
   "message" | "like" | "comment" | "review" | "shop" | "order" | "system",
@@ -20,18 +16,11 @@ const NOTIFICATION_TYPE_FROM_API: Record<
   system: NotificationType.System,
 };
 
-function getIo(): IoLike | null {
-  const global = globalThis as typeof globalThis & { __pakalaleIo?: IoLike };
-  return global.__pakalaleIo ?? null;
-}
-
 /** Push the fresh unread count to the user's connected clients. */
 async function emitUnreadCount(userId: string) {
-  const io = getIo();
-  if (!io) return;
   try {
     const unreadCount = await prisma.notification.count({ where: { userId, isRead: false } });
-    io.to(`user:${userId}`).emit("new_notification", { userId, unreadCount });
+    await broadcastToUser(userId, "new_notification", { userId, unreadCount });
   } catch (e) {
     console.error("Failed to emit notification count:", e);
   }

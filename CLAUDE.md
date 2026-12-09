@@ -2,16 +2,16 @@
 
 # Pakalale Marketplace
 
-Local-market trading platform: a public storefront (products, cart, wishlist, checkout), a community feed, buyer–seller chat with "deals", and dashboards for customers, shop owners and admins. Next.js 16 App Router + React 19, PostgreSQL via Prisma 7, Socket.IO for realtime, Cloudinary for media, Tailwind v4 + shadcn (`base-nova` style on `@base-ui/react`).
+Local-market trading platform: a public storefront (products, cart, wishlist, checkout), a community feed, buyer–seller chat with "deals", and dashboards for customers, shop owners and admins. Next.js 16 App Router + React 19, Supabase PostgreSQL via Prisma 7, Supabase Realtime for live chat/presence, Cloudinary for media, Tailwind v4 + shadcn (`base-nova` style on `@base-ui/react`).
 
 Next.js 16 differs from older versions. Read `node_modules/next/dist/docs/` before using a Next API you are unsure of. There is no route middleware file (`proxy.ts`); auth gating is done in the route-group layouts and in each API route via `requireSession`.
 
 ## Commands
 
 ```bash
-npm run dev          # tsx server.ts — custom HTTP server + Socket.IO + Next (dev)
-npm run build        # next build
-npm start            # tsx server.ts with the production build
+npm run dev          # next dev
+npm run build        # prisma generate && next build
+npm start            # next start (production build)
 npm run lint         # eslint
 npx tsc --noEmit     # type check (CI runs this, then build)
 npm run db:validate  # validate the Prisma schema
@@ -28,9 +28,11 @@ The app uses PostgreSQL only. Never commit `.env` or print connection credential
 
 ## Environment
 
-`.env` is loaded by `server.ts` (`dotenv`, override). Variables used:
+`.env` is loaded by Next. Variables used:
 
-- `DATABASE_URL` (PostgreSQL connection string; Prisma CLI loads it from `prisma.config.ts`)
+- `DATABASE_URL` (Supabase pooled connection, port 6543) for the app; `DIRECT_URL` (port 5432) for Prisma migrations via `prisma.config.ts`.
+- `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` for the browser Realtime client.
+- `SUPABASE_SECRET_KEY` (server-only) broadcasts realtime events; `SUPABASE_JWT_SECRET` signs the short-lived channel tokens from `/api/realtime/token`. Missing either disables realtime, it does not break the app.
 - `NEXTAUTH_SECRET` signs the session JWT. Required; `sessionToken.ts` throws without it.
 - `NEXTAUTH_URL` / `APP_URL` are the base URL for email links.
 - `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` for uploads.
@@ -40,9 +42,14 @@ The app uses PostgreSQL only. Never commit `.env` or print connection credential
 
 ## Architecture
 
-### Server
+### Server and realtime
 
-`server.ts` is the entry point in every environment. It wraps Next's request handler in a Node HTTP server and attaches Socket.IO on the same port. Socket auth reuses the session cookie. Events: `register`, `join_chat` (participants only), `send_message`, `typing`/`stop_typing`, `deal_status_changed`, plus online presence. Online state is held in memory, so the app must run as **one process** (PM2 `instances: 1`, single Docker container). The rate limiter (`src/lib/rateLimit.ts`) and API cache (`src/lib/cache.ts`) also rely on that. Vercel cannot run `server.ts`, so realtime does not work there.
+The app deploys to Vercel as a normal Next.js build; there is no custom Node server. Realtime runs on Supabase private channels:
+
+- `src/lib/realtime/topics.ts` names the topics: `user:<id>` (notifications, order updates, chat badges), `chat:<chatId>` (messages, typing), `presence:online` (who is online) and `typing:global` (chat-list typing previews).
+- Server code publishes with `src/lib/realtime/server.ts`, which POSTs to the Realtime REST broadcast endpoint — no WebSocket per request, which matters on serverless. `src/lib/chatRealtime.ts`, `src/lib/orderRealtime.ts` and `src/lib/notifications.ts` are the callers.
+- Browsers authenticate the channel with a short-lived JWT minted from the session cookie by `/api/realtime/token` (`src/lib/realtime/token.ts`) and apply it through `src/lib/realtime/client.ts`. RLS policies on `realtime.messages` (`supabase/migrations/*_realtime_authorization.sql`) decide which topics a user may read or publish to, so never trust a topic name alone.
+- Presence replaces the old in-memory online-user map, so nothing depends on a single process. The rate limiter (`src/lib/rateLimit.ts`) and API cache (`src/lib/cache.ts`) are still per-instance, so treat them as best-effort on serverless.
 
 ### Auth (custom; NextAuth has been removed)
 
@@ -77,7 +84,7 @@ Route groups in parentheses do not appear in URLs.
 
 ### Data (`prisma/schema.prisma`)
 
-PostgreSQL is the only application database. Prisma models and migrations are under `prisma/`; `src/lib/prisma.ts` provides the shared Prisma Client using the PostgreSQL driver adapter. All route handlers and helpers use Prisma. Helpers include `lib/notifications.ts` (PostgreSQL persistence plus realtime unread events), `lib/cloudinary.ts` + `api/upload` + `hooks/useUpload.ts` (media), and `lib/product.ts`.
+Supabase PostgreSQL is the only application database. Prisma models and migrations are under `prisma/`; `src/lib/prisma.ts` provides the shared Prisma Client using the PostgreSQL driver adapter over the pooler connection. All route handlers and helpers use Prisma. Helpers include `lib/notifications.ts` (PostgreSQL persistence plus realtime unread events), `lib/cloudinary.ts` + `api/upload` + `hooks/useUpload.ts` (media), and `lib/product.ts`.
 
 API conventions: return `NextResponse.json({ error, code? }, { status })` on failure. Checkout recomputes prices and reserves stock transactionally in PostgreSQL. Never trust client prices. Delivery options and fees live in `src/lib/delivery.ts`. Each order belongs to one shop and carries one delivery fee: store `subtotal`, `deliveryMethod`, `deliveryFee`, and `total = subtotal + deliveryFee`.
 
@@ -91,7 +98,7 @@ API conventions: return `NextResponse.json({ error, code? }, { status })` on fai
 
 ## Deployment
 
-A push to `main` triggers `.github/workflows/deploy.yml`, which SSHes into EC2, runs `git pull`, then `docker build` and `docker run -p 80:3000 --env-file .env`. The Dockerfile copies the full `.next` + `src` and runs `npx tsx server.ts` (not standalone output). `deploy/deploy.sh`, `deploy/nginx.conf` and `ecosystem.config.cjs` cover the PM2 + nginx setup. See `DEPLOY.md`.
+Vercel builds and serves the frontend and API routes on every push to `main`; Supabase hosts PostgreSQL and Realtime. There is no EC2 instance, PM2, nginx or Dockerfile any more. Migrations run manually with `npx prisma migrate deploy` against `DIRECT_URL`. See `DEPLOY.md` for the environment variables, the realtime policies and the verification checklist.
 
 ## Conventions
 

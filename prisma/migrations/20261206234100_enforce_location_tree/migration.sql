@@ -1,3 +1,7 @@
+ALTER TABLE "locations"
+  ADD COLUMN IF NOT EXISTS "province" TEXT,
+  ADD COLUMN IF NOT EXISTS "cluster" TEXT;
+
 UPDATE "locations"
 SET
   "province" = "name",

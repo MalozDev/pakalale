@@ -1,8 +1,5 @@
 import { normalizeOrderStatus, orderStatusLabel } from "@/lib/orderStatus";
-
-type IoLike = {
-  to: (room: string) => { emit: (event: string, payload: unknown) => unknown };
-};
+import { broadcastToUsers } from "@/lib/realtime/server";
 
 interface OrderStatusUpdate {
   orderId: string;
@@ -26,33 +23,11 @@ interface PickupLocationUpdate {
   etaMinutes?: number | null;
 }
 
-function getIo(): IoLike | null {
-  const global = globalThis as typeof globalThis & { __pakalaleIo?: IoLike };
-  return global.__pakalaleIo ?? null;
-}
-
-function emitToOrderParties(event: string, customerId: string, shopOwnerId: string | undefined, payload: unknown) {
-  const io = getIo();
-  if (!io) {
-    console.warn(`Order event ${event} was not sent: Socket.IO server is unavailable`);
-    return;
-  }
-
-  const recipients = new Set([customerId, shopOwnerId].filter((userId): userId is string => Boolean(userId)));
-  try {
-    for (const userId of recipients) io.to(`user:${userId}`).emit(event, payload);
-  } catch (error) {
-    console.error(`Failed to emit ${event}:`, error);
-  }
+function recipientsFor(customerId: string, shopOwnerId?: string) {
+  return [customerId, shopOwnerId].filter((userId): userId is string => Boolean(userId));
 }
 
 export function emitOrderStatusChanged(update: OrderStatusUpdate) {
-  const io = getIo();
-  if (!io) {
-    console.warn("Order status update was not sent: Socket.IO server is unavailable");
-    return;
-  }
-
   const status = normalizeOrderStatus(update.status);
   const previousStatus = update.previousStatus
     ? normalizeOrderStatus(update.previousStatus)
@@ -73,17 +48,8 @@ export function emitOrderStatusChanged(update: OrderStatusUpdate) {
     message,
     actorId: update.actorId,
   };
-  const recipients = new Set(
-    [update.customerId, update.shopOwnerId].filter((userId): userId is string => Boolean(userId))
-  );
 
-  try {
-    for (const userId of recipients) {
-      io.to(`user:${userId}`).emit("order_status_changed", payload);
-    }
-  } catch (error) {
-    console.error("Failed to emit order status update:", error);
-  }
+  void broadcastToUsers(recipientsFor(update.customerId, update.shopOwnerId), "order_status_changed", payload);
 }
 
 export function emitDeliveryArrived(update: {
@@ -93,7 +59,7 @@ export function emitDeliveryArrived(update: {
   shopName: string;
 }) {
   const orderRef = `#${update.orderId.slice(-6).toUpperCase()}`;
-  emitToOrderParties("delivery_stage_changed", update.customerId, update.shopOwnerId, {
+  void broadcastToUsers(recipientsFor(update.customerId, update.shopOwnerId), "delivery_stage_changed", {
     orderId: update.orderId,
     deliveryStage: "delivery_arrived",
     status: "delivery_in_progress",
@@ -110,36 +76,19 @@ export function emitCourierLocationUpdated(update: {
   lng: number;
   updatedAt: string;
 }) {
-  emitToOrderParties("courier_location_updated", update.customerId, update.shopOwnerId, {
+  void broadcastToUsers(recipientsFor(update.customerId, update.shopOwnerId), "courier_location_updated", {
     orderId: update.orderId,
     location: { lat: update.lat, lng: update.lng, updatedAt: update.updatedAt },
   });
 }
 
 export function emitPickupLocationUpdated(update: PickupLocationUpdate) {
-  const io = getIo();
-  if (!io) {
-    console.warn("Pickup location update was not sent: Socket.IO server is unavailable");
-    return;
-  }
-
-  const payload = {
+  void broadcastToUsers(recipientsFor(update.customerId, update.shopOwnerId), "pickup_location_updated", {
     orderId: update.orderId,
     updatedAt: update.updatedAt,
     sharing: update.sharing,
     distanceKm: update.distanceKm,
     speedKmh: update.speedKmh,
     etaMinutes: update.etaMinutes,
-  };
-  const recipients = new Set(
-    [update.customerId, update.shopOwnerId].filter((userId): userId is string => Boolean(userId))
-  );
-
-  try {
-    for (const userId of recipients) {
-      io.to(`user:${userId}`).emit("pickup_location_updated", payload);
-    }
-  } catch (error) {
-    console.error("Failed to emit pickup location update:", error);
-  }
+  });
 }

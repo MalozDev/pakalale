@@ -1,230 +1,137 @@
-# 🚀 Pakalale Deployment Guide (AWS EC2)
+# 🚀 Pakalale Deployment Guide (Vercel + Supabase)
 
-This guide walks you through deploying Pakalale to AWS EC2 with full WebSocket support.
+The app is a single Next.js deployment: the frontend **and** the API routes run
+on Vercel. Supabase provides PostgreSQL and Realtime; Cloudinary continues to
+serve uploads. There is no long-running Node/Socket.IO server and no EC2
+instance to maintain.
 
-## Deploying the Next.js app to Vercel
+| Concern | Service | Notes |
+|---|---|---|
+| Pages + `/api/*` | Vercel | `next build` / `next start`; no custom server |
+| Database | Supabase Postgres | Prisma over the connection pooler |
+| Live chat, notifications, presence | Supabase Realtime | Private channels, authorized by app-minted JWTs |
+| Images / files | Cloudinary | Unchanged |
 
-Vercel can build and host the Next.js pages and API routes. Import the repository with its root directory set to the project root and use `npm run build` as the build command. Configure the app's environment variables in the Vercel project settings for each deployment environment; do not commit `.env` files.
+## 1. Supabase project
 
-The app's `server.ts` starts a custom HTTP server with Socket.IO and is used by the local and EC2 `start` scripts. Vercel's Next.js deployment does not launch that process, so real-time chat and online-presence events need a separate realtime service or a host that runs the custom Node server. Use the EC2 instructions below when the bundled Socket.IO server is required.
+1. Create the project and copy **Project URL** and **Publishable key** from
+   *Connect*.
+2. Copy both connection strings from *Connect → ORM / Direct*:
+   - **Transaction pooler** (port `6543`) → `DATABASE_URL`
+   - **Direct connection** (port `5432`) → `DIRECT_URL` (migrations only)
+3. Copy the **JWT secret** from *Project Settings → API → JWT Settings* →
+   `SUPABASE_JWT_SECRET`. Realtime Authorization needs it to verify the tokens
+   `/api/realtime/token` issues. (Projects that have moved to asymmetric signing
+   keys must keep the legacy secret available for Realtime.)
+4. Copy a **secret key** (`sb_secret_…`) → `SUPABASE_SECRET_KEY`. It is used
+   server-side only, to broadcast events.
 
-## Prerequisites
-
-- AWS account (free tier eligible)
-- Domain name (optional but recommended for SSL)
-- A PostgreSQL connection string for `DATABASE_URL`
-- Cloudinary API keys
-
-## Step 1: Launch EC2 Instance
-
-1. Go to [AWS EC2 Console](https://console.aws.amazon.com/ec2/)
-2. Click **Launch Instance**
-3. Configure:
-   - **Name**: `pakalale-server`
-   - **AMI**: Ubuntu 22.04 LTS (Free tier eligible)
-   - **Instance type**: `t2.micro` (Free tier: 750 hrs/month)
-   - **Key pair**: Create new or select existing (for SSH access)
-   - **Network settings**: 
-     - Allow SSH (port 22) from your IP
-     - Allow HTTP (port 80) from anywhere
-     - Allow HTTPS (port 443) from anywhere
-   - **Storage**: 20 GB (free tier includes 30 GB)
-
-4. Click **Launch Instance**
-
-## Step 2: Connect to Your Instance
+## 2. Apply the schema and realtime policies
 
 ```bash
-# Download your key pair (.pem file) if you haven't already
-chmod 400 your-key.pem
-
-# Connect via SSH
-ssh -i your-key.pem ubuntu@your-ec2-public-ip
+# .env must contain DATABASE_URL and DIRECT_URL for this step
+npm run db:generate
+npx prisma migrate deploy
+npm run db:seed
+npm run db:create-admin   # optional, needs ADMIN_SEED_* env vars
 ```
 
-## Step 3: Upload Your Code
+### Moving existing data off the old database
 
-**Option A: Using Git (recommended)**
-```bash
-# On the EC2 instance
-sudo apt-get update
-sudo apt-get install -y git
-git clone https://github.com/your-username/pakalale.git /var/www/pakalale
-cd /var/www/pakalale
-```
-
-**Option B: Using SCP (from your local machine)**
-```bash
-# From your local machine
-scp -i your-key.pem -r ./ your-username@ec2-ip:/var/www/pakalale/
-```
-
-## Step 4: Setup Environment Variables
+If the old Postgres still holds production data, copy it first and skip
+`db:seed`:
 
 ```bash
-cd /var/www/pakalale
-nano .env
+# 1. Dump the old database (schema, data and _prisma_migrations)
+pg_dump "$OLD_DATABASE_URL" --no-owner --no-privileges -Fc -f pakalale.dump
+
+# 2. Restore into Supabase over the DIRECT connection (port 5432, not 6543)
+pg_restore --no-owner --no-privileges -d "$DIRECT_URL" pakalale.dump
+
+# 3. Confirm Prisma sees every migration as applied
+npx prisma migrate status
 ```
 
-Add your environment variables:
-```env
-# PostgreSQL (Prisma)
-DATABASE_URL=postgresql://username:password@host:5432/database?sslmode=require
+`pg_dump`/`pg_restore` must be client version 15 or newer to match Supabase.
+Restoring the `_prisma_migrations` table is what lets `migrate status` report a
+clean history; only run `migrate deploy` afterwards if it reports pending
+migrations.
 
-# NextAuth
-NEXTAUTH_SECRET=your-random-secret-key-here
-NEXTAUTH_URL=https://your-domain.com
-
-# Cloudinary
-CLOUDINARY_CLOUD_NAME=your_cloud_name
-CLOUDINARY_API_KEY=your_api_key
-CLOUDINARY_API_SECRET=your_api_secret
-
-# Server
-PORT=3000
-NODE_ENV=production
-```
-
-Save and exit (Ctrl+X, Y, Enter).
-
-## Step 5: Run Deployment Script
+Then apply the Realtime policies, either through the CLI or by pasting the file
+into the SQL editor:
 
 ```bash
-chmod +x deploy/deploy.sh
-./deploy/deploy.sh
+supabase db push   # or run supabase/migrations/20261209120000_realtime_authorization.sql
 ```
 
-The script will:
-- Install Node.js, PM2, Nginx, and Certbot
-- Build your Next.js app
-- Configure Nginx as reverse proxy
-- Setup SSL with Let's Encrypt (if domain provided)
-- Start the app with PM2
+Finally open *Realtime → Settings* and **disable “Allow public access”**.
+Without that, private channels are not enforced.
 
-## Step 6: Verify Deployment
+## 3. Environment variables (Vercel → Project → Settings → Environment Variables)
 
-```bash
-# Check if app is running
-pm2 status
+| Variable | Purpose |
+|---|---|
+| `DATABASE_URL` | Supabase pooled connection (`...pooler.supabase.com:6543/postgres?sslmode=require`) |
+| `DIRECT_URL` | Supabase direct connection (`...:5432`) for migrations |
+| `NEXT_PUBLIC_SUPABASE_URL` | `https://<project-ref>.supabase.co` |
+| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Browser key (`sb_publishable_…`) |
+| `SUPABASE_SECRET_KEY` | Server-only key used to broadcast (`sb_secret_…`) |
+| `SUPABASE_JWT_SECRET` | Signs/validates realtime channel tokens |
+| `NEXTAUTH_SECRET` | Signs the `pakalale-session` cookie |
+| `NEXTAUTH_URL`, `APP_URL`, `NEXT_PUBLIC_APP_URL` | Public site URL, e.g. `https://www.pakalale.com` |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Google sign-in |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `EMAIL_FROM` | Transactional email |
+| `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | Uploads |
+| `YANGO_DELIVERY_TOKEN`, `YANGO_DELIVERY_API_URL`, `YANGO_COUNTRY_CODE`, `DELIVERY_QUOTE_SECRET` | Delivery integration |
 
-# View logs
-pm2 logs pakalale
+`DIRECT_URL`, `SUPABASE_SECRET_KEY` and `SUPABASE_JWT_SECRET` are server-side
+secrets: never expose them to the browser (`NEXT_PUBLIC_` prefix).
 
-# Test the app
-curl http://localhost:3000
-```
+## 4. Deploy
 
-## Step 7: Setup Domain (Optional)
+Import the repository in Vercel with the project root as the root directory.
+Build command `npm run build`, output directory `.next`. Production env vars must
+be set before the first build; `prisma generate` runs as part of the build.
 
-If you have a domain:
+Google sign-in redirect URI for the deployed domain:
+`${APP_URL}/api/auth/google/callback`.
 
-1. **Point your domain to EC2 IP**:
-   - Go to your domain registrar
-   - Add an A record: `@` → `your-ec2-public-ip`
-   - Add a CNAME record: `www` → `@`
+## 5. Verify the deployment
 
-2. **Run the deployment script again** with your domain:
-   ```bash
-   ./deploy/deploy.sh
-   # Enter your domain when prompted
-   ```
+- [ ] Signed-out `/api/auth/me` returns 401; sign-in sets `pakalale-session`.
+- [ ] `GET /api/realtime/token` returns a token when signed in and 501 when
+      `SUPABASE_JWT_SECRET` is missing.
+- [ ] Two browsers signed in as different users: a chat message appears in the
+      open conversation, and the recipient's badge/toast fires without reload.
+- [ ] The green “online” dot updates when the other tab closes.
+- [ ] An order status change fires the toast for the customer.
+- [ ] An image upload returns a `res.cloudinary.com` URL.
+- [ ] Reports/CSV export and delivery quote endpoints still respond.
 
-3. **Verify SSL**:
-   ```bash
-   sudo certbot certificates
-   ```
+## 6. Decommission EC2
 
-## Useful Commands
+Once the Vercel deployment is serving traffic:
 
-```bash
-# App management
-pm2 status                    # Check app status
-pm2 logs pakalale            # View logs
-pm2 restart pakalale         # Restart app
-pm2 stop pakalale            # Stop app
-pm2 monit                    # Monitor resources
+1. Point the domain's DNS at Vercel and confirm HTTPS.
+2. Stop the PM2 process (`pm2 delete pakalale`), then `pm2 save`.
+3. Remove the nginx site and the Certbot certificates (`certbot delete`).
+4. Take a final database dump from the old instance, then terminate it.
 
-# Nginx
-sudo nginx -t                # Test config
-sudo systemctl restart nginx # Restart Nginx
-sudo systemctl status nginx  # Check status
-
-# SSL
-sudo certbot renew           # Renew certificates
-sudo certbot certificates    # Check certificates
-
-# System
-htop                         # Monitor resources
-df -h                        # Check disk space
-free -h                      # Check memory
-```
+The repository no longer ships `server.ts`, PM2 config, nginx config or a
+Dockerfile — Vercel builds the app directly.
 
 ## Troubleshooting
 
-### App won't start
-```bash
-# Check logs
-pm2 logs pakalale
+**Realtime connects but nothing arrives.** Check, in order: “Allow public
+access” disabled under *Realtime → Settings*; the SQL policies applied; the
+browser console shows no 401 from `/api/realtime/token`; `SUPABASE_SECRET_KEY`
+set on Vercel (server broadcasts are dropped with a log line when it is
+missing).
 
-# Check if port 3000 is in use
-sudo lsof -i :3000
+**`/api/realtime/token` returns 501.** `SUPABASE_JWT_SECRET` is not set.
 
-# Restart PM2
-pm2 restart all
-```
+**Prisma migrations fail with “prepared statement already exists” or timeouts.**
+`DIRECT_URL` is pointing at the pooled port. Migrations must use `5432`.
 
-### WebSocket not connecting
-1. Check Nginx config: `sudo nginx -t`
-2. Check firewall: `sudo ufw status`
-3. Check security groups in AWS (ports 80, 443 must be open)
-
-### SSL not working
-```bash
-# Force renew
-sudo certbot renew --force-renewal
-
-# Check certificates
-sudo certbot certificates
-```
-
-### High memory usage
-```bash
-# Check memory
-free -h
-
-# Restart app
-pm2 restart pakalale
-
-# If consistently high, consider upgrading to t3.small
-```
-
-## Cost Estimate (AWS Free Tier)
-
-| Resource | Free Allowance | Cost After Free Tier |
-|---|---|---|
-| EC2 t2.micro | 750 hrs/month | ~$8/month |
-| EBS Storage | 30 GB | ~$3/month |
-| Data Transfer | 100 GB/month | ~$9/month |
-
-**Total**: Free for 12 months, then ~$20/month
-
-## Security Checklist
-
-- [ ] SSH key is secure (not shared)
-- [ ] Firewall is enabled (UFW)
-- [ ] Only necessary ports are open (22, 80, 443)
-- [ ] PostgreSQL accepts connections only from trusted application hosts
-- [ ] Environment variables are secure
-- [ ] SSL is enabled and working
-- [ ] PM2 is configured to restart on crash
-
-## Next Steps
-
-1. **Setup monitoring**: Consider adding PM2 Plus or a service like UptimeRobot
-2. **Backup strategy**: Enable automated PostgreSQL backups and point-in-time recovery
-3. **CI/CD**: Setup GitHub Actions for automatic deployments
-4. **Scaling**: If traffic grows, upgrade to t3.small or add load balancing
-
----
-
-**Need help?** Check the [AWS EC2 Documentation](https://docs.aws.amazon.com/ec2/) or [PM2 Documentation](https://pm2.keymetrics.io/)
+**Too many database connections.** `DATABASE_URL` is pointing at the direct
+connection instead of the pooler on `6543`.
