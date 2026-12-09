@@ -12,11 +12,13 @@ function createPrismaClient() {
     throw new Error("DATABASE_URL is required to connect to PostgreSQL");
   }
 
-  const adapter = new PrismaPg({ connectionString });
+  // Supabase's pooler sits in front of Postgres, so the client keeps its own
+  // small pool and lets pgbouncer handle fan-out across serverless invocations.
+  const adapter = new PrismaPg({ connectionString, max: 5 });
   const client = new PrismaClient({ adapter });
 
-  // Wrap $transaction to add a default timeout (30s) because the Prisma.io
-  // database connection has higher latency and the default 5s is too short.
+  // Wrap $transaction to add a default timeout (30s) because the pooled
+  // connection has higher latency than a local database and 5s is too short.
   const originalTransaction = client.$transaction.bind(client);
   client.$transaction = ((fn: any, options?: any) => {
     if (Array.isArray(fn)) {

@@ -1,22 +1,22 @@
 "use client";
 
-import { useEffect, useRef } from "react";
-import { io, Socket } from "socket.io-client";
+import { useEffect } from "react";
 import toast from "react-hot-toast";
 import { useNotificationStore } from "@/store/notificationStore";
 import { useChatStore } from "@/store/chatStore";
 import { useOnlineStore } from "@/store/onlineStore";
 import { useTypingStore } from "@/store/typingStore";
-
-const SOCKET_URL = typeof window !== "undefined" ? window.location.origin : "";
+import { cleanupChannel, openPrivateChannel } from "@/lib/realtime/client";
+import { PRESENCE_TOPIC, TYPING_TOPIC, userTopic } from "@/lib/realtime/topics";
 
 /**
- * Global socket connection that runs in the dashboard layout.
- * Listens for new messages and notifications
- * and pushes counts to zustand stores in real-time.
+ * Global realtime connection that runs in the dashboard layout.
+ *
+ * Joins the signed-in user's private channel for notifications, order updates
+ * and chat badges, plus the app-wide presence channel. Replaces the Socket.IO
+ * connection that used to require a long-running Node server.
  */
 export function useGlobalSocket(userId?: string) {
-  const socketRef = useRef<Socket | null>(null);
   const setUnreadCount = useNotificationStore((s) => s.setUnreadCount);
   const setChatUnread = useChatStore((s) => s.setTotalUnread);
   const incrementChatUnread = useChatStore((s) => s.incrementUnread);
@@ -26,88 +26,62 @@ export function useGlobalSocket(userId?: string) {
   const setTyping = useTypingStore((s) => s.setTyping);
   const clearTyping = useTypingStore((s) => s.clearTyping);
 
+  // ── Signed-in time tracking ──
+  // Count visible signed-in time; the server caps gaps to avoid counting idle tabs.
   useEffect(() => {
     if (!userId) return;
 
-    const socket = io(SOCKET_URL, {
-      transports: ["websocket", "polling"],
-      reconnection: true,
-      reconnectionAttempts: 10,
-      reconnectionDelay: 1000,
-    });
+    const sendHeartbeat = () => {
+      if (document.visibilityState !== "visible") return;
+      fetch("/api/user/heartbeat", { method: "POST" }).catch(() => {});
+    };
+    const heartbeatInterval = setInterval(sendHeartbeat, 60_000);
+    document.addEventListener("visibilitychange", sendHeartbeat);
+    sendHeartbeat();
 
-    socketRef.current = socket;
+    return () => {
+      clearInterval(heartbeatInterval);
+      document.removeEventListener("visibilitychange", sendHeartbeat);
+    };
+  }, [userId]);
 
-    socket.on("connect", () => {
-      socket.emit("register", userId);
-    });
+  // ── Personal channel: notifications, orders, chat badges and toasts ──
+  useEffect(() => {
+    if (!userId) return;
 
-    socket.on("reconnect", () => {
-      socket.emit("register", userId);
-    });
+    const opened = openPrivateChannel(userTopic(userId));
+    if (!opened) return;
 
-    // ── Real-time notification count ──
-    socket.on("new_notification", (data: { userId: string; unreadCount?: number }) => {
-      if (data.userId === userId) {
+    const { channel } = opened;
+
+    channel
+      .on("broadcast", { event: "new_notification" }, ({ payload }) => {
+        const data = payload as { userId: string; unreadCount?: number };
+        if (data.userId !== userId) return;
         if (data.unreadCount !== undefined) {
           setUnreadCount(data.unreadCount);
         } else {
-          // Increment if we don't have exact count
-          useNotificationStore.setState((s) => ({
-            unreadCount: s.unreadCount + 1,
-          }));
+          useNotificationStore.setState((s) => ({ unreadCount: s.unreadCount + 1 }));
         }
-      }
-    });
-
-    // ── Real-time chat unread count ──
-    // The chat API sends the recipient's authoritative unread total after every
-    // delivered message and every read, so every nav badge can share one store.
-    socket.on("new_message_count", (data: { userId: string; totalUnread?: number }) => {
-      if (data.userId === userId && typeof data.totalUnread === "number") {
-        setChatUnread(data.totalUnread);
-      }
-    });
-
-    // ── Global online status tracking ──
-    socket.on("online_users_list", (data: { users: string[] }) => {
-      setOnlineUsers(data.users);
-    });
-
-    socket.on("user_online", (data: { userId: string }) => {
-      addOnlineUser(data.userId);
-    });
-
-    socket.on("user_offline", (data: { userId: string }) => {
-      removeOnlineUser(data.userId);
-    });
-
-    // ── Global typing status for chat list ──
-    socket.on("user_typing_global", (data: { chatId: string; userId: string; userName: string }) => {
-      if (data.userId !== userId) {
-        setTyping(data.chatId, data.userId, data.userName);
-      }
-    });
-
-    socket.on("user_stop_typing_global", (data: { chatId: string; userId: string }) => {
-      clearTyping(data.chatId, data.userId);
-    });
-
-    // ── New chat message ──
-    // Bump the badge and pop a short toast, the same way order updates pop. A
-    // message for the conversation already on screen is left to the chat page.
-    socket.on(
-      "new_message",
-      (msg: {
-        chatId: string;
-        senderId: string;
-        senderName?: string;
-        content?: string;
-        type?: string;
-        id?: string;
-      }) => {
-        if (msg.senderId === userId) return;
-        const viewingChat = new URLSearchParams(window.location.search).get("chatId") === msg.chatId;
+      })
+      .on("broadcast", { event: "new_message_count" }, ({ payload }) => {
+        const data = payload as { userId: string; totalUnread?: number };
+        if (data.userId === userId && typeof data.totalUnread === "number") {
+          setChatUnread(data.totalUnread);
+        }
+      })
+      .on("broadcast", { event: "new_message" }, ({ payload }) => {
+        const msg = payload as {
+          chatId: string;
+          senderId: string;
+          senderName?: string;
+          content?: string;
+          type?: string;
+          id?: string;
+        };
+        if (!msg || msg.senderId === userId) return;
+        const viewingChat =
+          new URLSearchParams(window.location.search).get("chatId") === msg.chatId;
         if (viewingChat) return;
 
         incrementChatUnread();
@@ -128,19 +102,16 @@ export function useGlobalSocket(userId?: string) {
           duration: 6000,
           icon: "💬",
         });
-      }
-    );
-
-    socket.on(
-      "order_status_changed",
-      (data: {
-        orderId: string;
-        status: string;
-        previousStatus?: string;
-        title: string;
-        message: string;
-        actorId?: string;
-      }) => {
+      })
+      .on("broadcast", { event: "order_status_changed" }, ({ payload }) => {
+        const data = payload as {
+          orderId: string;
+          status: string;
+          previousStatus?: string;
+          title: string;
+          message: string;
+          actorId?: string;
+        };
         window.dispatchEvent(new CustomEvent("order-status-changed", { detail: data }));
         if (data.actorId !== userId) {
           const toastOptions = {
@@ -153,52 +124,89 @@ export function useGlobalSocket(userId?: string) {
             toast.success(data.message, toastOptions);
           }
         }
-      }
-    );
-
-    socket.on("delivery_stage_changed", (data: { orderId: string; title: string; message: string }) => {
-      window.dispatchEvent(new CustomEvent("order-status-changed", { detail: data }));
-      toast.success(data.message, {
-        id: `order-stage-${data.orderId}-arrived`,
-        duration: 6000,
-      });
-    });
-
-    socket.on(
-      "courier_location_updated",
-      (data: { orderId: string; location: { lat: number; lng: number; updatedAt: string } }) => {
-        window.dispatchEvent(new CustomEvent("courier-location-updated", { detail: data }));
-      }
-    );
-
-    socket.on("pickup_location_updated", (data: { orderId: string; updatedAt: string; sharing: boolean }) => {
-      window.dispatchEvent(new CustomEvent("pickup-location-updated", { detail: data }));
-    });
-
-    // Count visible signed-in time; the server caps gaps to avoid counting idle tabs.
-    const sendHeartbeat = () => {
-      if (document.visibilityState !== "visible") return;
-      fetch("/api/user/heartbeat", { method: "POST" }).catch(() => {});
-    };
-    const heartbeatInterval = setInterval(sendHeartbeat, 60_000);
-    document.addEventListener("visibilitychange", sendHeartbeat);
-    sendHeartbeat();
+      })
+      .on("broadcast", { event: "delivery_stage_changed" }, ({ payload }) => {
+        const data = payload as { orderId: string; title: string; message: string };
+        window.dispatchEvent(new CustomEvent("order-status-changed", { detail: data }));
+        toast.success(data.message, {
+          id: `order-stage-${data.orderId}-arrived`,
+          duration: 6000,
+        });
+      })
+      .on("broadcast", { event: "courier_location_updated" }, ({ payload }) => {
+        window.dispatchEvent(new CustomEvent("courier-location-updated", { detail: payload }));
+      })
+      .on("broadcast", { event: "pickup_location_updated" }, ({ payload }) => {
+        window.dispatchEvent(new CustomEvent("pickup-location-updated", { detail: payload }));
+      })
+      .subscribe();
 
     return () => {
-      clearInterval(heartbeatInterval);
-      document.removeEventListener("visibilitychange", sendHeartbeat);
-      socket.disconnect();
-      socketRef.current = null;
+      void cleanupChannel(opened);
     };
   }, [
     userId,
     setUnreadCount,
     setChatUnread,
     incrementChatUnread,
-    setOnlineUsers,
-    addOnlineUser,
-    removeOnlineUser,
     setTyping,
     clearTyping,
   ]);
+
+  // ── Typing previews for the conversation list ──
+  useEffect(() => {
+    if (!userId) return;
+
+    const opened = openPrivateChannel(TYPING_TOPIC);
+    if (!opened) return;
+
+    const { channel } = opened;
+
+    channel
+      .on("broadcast", { event: "user_typing" }, ({ payload }) => {
+        const data = payload as { chatId: string; userId: string; userName: string };
+        if (!data || data.userId === userId) return;
+        setTyping(data.chatId, data.userId, data.userName);
+      })
+      .on("broadcast", { event: "user_stop_typing" }, ({ payload }) => {
+        const data = payload as { chatId: string; userId: string };
+        if (!data) return;
+        clearTyping(data.chatId, data.userId);
+      })
+      .subscribe();
+
+    return () => {
+      void cleanupChannel(opened);
+    };
+  }, [userId, setTyping, clearTyping]);
+
+  // ── App-wide presence: who is online right now ──
+  useEffect(() => {
+    if (!userId) return;
+
+    const opened = openPrivateChannel(PRESENCE_TOPIC, { presence: { key: userId } });
+    if (!opened) return;
+
+    const { channel } = opened;
+
+    channel
+      .on("presence", { event: "sync" }, () => {
+        setOnlineUsers(Object.keys(channel.presenceState()));
+      })
+      .on("presence", { event: "join" }, ({ key }) => {
+        addOnlineUser(key);
+      })
+      .on("presence", { event: "leave" }, ({ key }) => {
+        removeOnlineUser(key);
+      })
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          void channel.track({ userId, onlineAt: new Date().toISOString() });
+        }
+      });
+
+    return () => {
+      void cleanupChannel(opened);
+    };
+  }, [userId, setOnlineUsers, addOnlineUser, removeOnlineUser]);
 }

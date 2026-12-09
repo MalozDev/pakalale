@@ -1,9 +1,9 @@
 "use client";
 
 import { useEffect, useRef, useCallback, useState } from "react";
-import { io, Socket } from "socket.io-client";
-
-const SOCKET_URL = typeof window !== "undefined" ? window.location.origin : "";
+import type { RealtimeChannel } from "@supabase/supabase-js";
+import { cleanupChannel, openPrivateChannel, type PrivateChannel } from "@/lib/realtime/client";
+import { chatTopic, TYPING_TOPIC } from "@/lib/realtime/topics";
 
 interface UseSocketOptions {
   userId?: string;
@@ -28,6 +28,14 @@ export interface SocketMessage {
   recipientIds?: string[];
 }
 
+/**
+ * Live conversation channel (`chat:<chatId>`).
+ *
+ * Subscribes to a private Supabase channel that carries new messages, typing
+ * indicators and presence for the conversation currently on screen. Server
+ * broadcasts arrive as `broadcast` events; who is in the chat comes from
+ * Realtime Presence.
+ */
 export function useSocket({
   userId,
   chatId,
@@ -37,126 +45,105 @@ export function useSocket({
   onUserJoined,
   onUserLeft,
 }: UseSocketOptions) {
-  const socketRef = useRef<Socket | null>(null);
+  const channelRef = useRef<RealtimeChannel | null>(null);
+  const typingChannelRef = useRef<RealtimeChannel | null>(null);
   const [isConnected, setIsConnected] = useState(false);
   const [onlineUsers, setOnlineUsers] = useState<string[]>([]);
 
-  // Connect socket
+  // Handlers change on every render in the chat pages. Keep them in a ref so
+  // the subscription is only torn down when the conversation changes.
+  const handlersRef = useRef({ onMessage, onTyping, onStopTyping, onUserJoined, onUserLeft });
   useEffect(() => {
-    if (!userId) return;
-
-    const socket = io(SOCKET_URL, {
-      transports: ["websocket", "polling"],
-      reconnection: true,
-      reconnectionAttempts: 10,
-      reconnectionDelay: 1000,
-    });
-
-    socketRef.current = socket;
-
-    socket.on("connect", () => {
-      setIsConnected(true);
-      socket.emit("register", userId);
-      console.log("🔌 Connected to chat server");
-    });
-
-    socket.on("disconnect", () => {
-      setIsConnected(false);
-      console.log("🔌 Disconnected from chat server");
-    });
-
-    socket.on("reconnect", () => {
-      socket.emit("register", userId);
-      if (chatId) socket.emit("join_chat", chatId);
-    });
-
-    return () => {
-      socket.disconnect();
-      socketRef.current = null;
-    };
-  }, [userId]);
-
-  // Join/leave chat room
-  useEffect(() => {
-    const socket = socketRef.current;
-    if (!socket || !chatId) return;
-
-    socket.emit("join_chat", chatId);
-
-    return () => {
-      socket.emit("leave_chat", chatId);
-    };
-  }, [chatId]);
-
-  // Listen for events
-  useEffect(() => {
-    const socket = socketRef.current;
-    if (!socket) return;
-
-    if (onMessage) socket.on("new_message", onMessage);
-    if (onTyping) socket.on("user_typing", onTyping);
-    if (onStopTyping) socket.on("user_stop_typing", onStopTyping);
-
-    socket.on("user_joined", (data: { chatId: string; userId: string }) => {
-      setOnlineUsers((prev) => (prev.includes(data.userId) ? prev : [...prev, data.userId]));
-      onUserJoined?.(data);
-    });
-
-    socket.on("user_left", (data: { chatId: string; userId: string }) => {
-      setOnlineUsers((prev) => prev.filter((id) => id !== data.userId));
-      onUserLeft?.(data);
-    });
-
-    socket.on("online_users", (data: { users: string[] }) => {
-      setOnlineUsers(data.users);
-    });
-
-    return () => {
-      socket.off("new_message");
-      socket.off("user_typing");
-      socket.off("user_stop_typing");
-      socket.off("user_joined");
-      socket.off("user_left");
-      socket.off("online_users");
-    };
+    handlersRef.current = { onMessage, onTyping, onStopTyping, onUserJoined, onUserLeft };
   }, [onMessage, onTyping, onStopTyping, onUserJoined, onUserLeft]);
 
-  const sendMessage = useCallback(
-    (data: Omit<SocketMessage, "id" | "timestamp">) => {
-      const socket = socketRef.current;
-      if (!socket) return;
-      const message: SocketMessage = {
-        ...data,
-        id: `temp-${Date.now()}`,
-        timestamp: new Date().toISOString(),
-      };
-      socket.emit("send_message", message);
-      return message;
-    },
-    []
-  );
+  useEffect(() => {
+    // Cleanup from the previous run already reset the connection state, so a
+    // signed-out or closed conversation needs no extra setState here.
+    if (!userId || !chatId) return;
+
+    // The presence key is the user id so `presenceState()` can be read straight
+    // into the online-user list for this conversation.
+    const opened: PrivateChannel | null = openPrivateChannel(chatTopic(chatId), {
+      presence: { key: userId },
+    });
+    if (!opened) return;
+
+    const { channel } = opened;
+    channelRef.current = channel;
+
+    // Second channel so the chat list can show "typing…" for conversations the
+    // user is not viewing (the per-chat channel only reaches open chats).
+    const openedTyping = openPrivateChannel(TYPING_TOPIC);
+    typingChannelRef.current = openedTyping?.channel ?? null;
+    openedTyping?.channel.subscribe();
+
+    channel
+      .on("broadcast", { event: "new_message" }, ({ payload }) => {
+        handlersRef.current.onMessage?.(payload as SocketMessage);
+      })
+      .on("broadcast", { event: "user_typing" }, ({ payload }) => {
+        const data = payload as { chatId: string; userId: string; userName: string };
+        if (!data || data.userId === userId) return;
+        handlersRef.current.onTyping?.(data);
+      })
+      .on("broadcast", { event: "user_stop_typing" }, ({ payload }) => {
+        const data = payload as { chatId: string; userId: string };
+        if (!data || data.userId === userId) return;
+        handlersRef.current.onStopTyping?.(data);
+      })
+      .on("presence", { event: "sync" }, () => {
+        setOnlineUsers(Object.keys(channel.presenceState()));
+      })
+      .on("presence", { event: "join" }, ({ key }) => {
+        setOnlineUsers((prev) => (prev.includes(key) ? prev : [...prev, key]));
+        handlersRef.current.onUserJoined?.({ chatId, userId: key });
+      })
+      .on("presence", { event: "leave" }, ({ key }) => {
+        setOnlineUsers((prev) => prev.filter((id) => id !== key));
+        handlersRef.current.onUserLeft?.({ chatId, userId: key });
+      })
+      .subscribe((status) => {
+        const connected = status === "SUBSCRIBED";
+        setIsConnected(connected);
+        if (connected) {
+          void channel.track({ userId, joinedAt: new Date().toISOString() });
+        }
+      });
+
+    return () => {
+      channelRef.current = null;
+      typingChannelRef.current = null;
+      setIsConnected(false);
+      setOnlineUsers([]);
+      void cleanupChannel(opened);
+      void cleanupChannel(openedTyping);
+    };
+  }, [userId, chatId]);
 
   const startTyping = useCallback(
     (userName: string) => {
-      const socket = socketRef.current;
-      if (!socket || !userId || !chatId) return;
-      socket.emit("typing", { chatId, userId, userName });
+      const channel = channelRef.current;
+      if (!channel || !userId || !chatId) return;
+      const payload = { chatId, userId, userName };
+      void channel.send({ type: "broadcast", event: "user_typing", payload });
+      void typingChannelRef.current?.send({ type: "broadcast", event: "user_typing", payload });
     },
     [userId, chatId]
   );
 
   const stopTyping = useCallback(() => {
-    const socket = socketRef.current;
-    if (!socket || !userId || !chatId) return;
-    socket.emit("stop_typing", { chatId, userId });
+    const channel = channelRef.current;
+    if (!channel || !userId || !chatId) return;
+    const payload = { chatId, userId };
+    void channel.send({ type: "broadcast", event: "user_stop_typing", payload });
+    void typingChannelRef.current?.send({ type: "broadcast", event: "user_stop_typing", payload });
   }, [userId, chatId]);
 
   return {
     isConnected,
     onlineUsers,
-    sendMessage,
     startTyping,
     stopTyping,
-    socket: socketRef.current,
   };
 }
