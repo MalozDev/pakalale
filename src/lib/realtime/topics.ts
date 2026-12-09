@@ -17,6 +17,14 @@ export function chatTopic(chatId: string) {
   return `chat:${chatId}`;
 }
 
+/**
+ * File upload progress and completion notifications.
+ * Allows clients to track the status of file uploads in real-time.
+ */
+export function uploadTopic(userId: string) {
+  return `upload:${userId}`;
+}
+
 /** App-wide online/offline presence. */
 export const PRESENCE_TOPIC = "presence:online";
 
@@ -26,3 +34,9 @@ export const PRESENCE_TOPIC = "presence:online";
  * typing was broadcast to every connected client.
  */
 export const TYPING_TOPIC = "typing:global";
+
+/**
+ * Global feed for broadcasting events, updates, or messages to all users.
+ * Suitable for announcements or other public information.
+ */
+export const FEED_TOPIC = "feed:global";

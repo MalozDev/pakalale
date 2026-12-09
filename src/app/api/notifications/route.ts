@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getSessionUser } from "@/lib/session";
 import { getCached, setCache, invalidateCache } from "@/lib/cache";
+import { broadcastToUser } from "@/lib/realtime/server";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -56,6 +57,7 @@ export async function PUT(request: NextRequest) {
     if (action === "markAllRead") {
       await prisma.notification.updateMany({ where: { userId: session.id, isRead: false }, data: { isRead: true } });
       invalidateCache(`notif:${session.id}`);
+      await emitUnreadCount(session.id);
       return NextResponse.json({ success: true });
     }
 
@@ -68,6 +70,7 @@ export async function PUT(request: NextRequest) {
         data: { isRead: body.isRead ?? true },
       });
       invalidateCache(`notif:${session.id}`);
+      await emitUnreadCount(session.id);
       return NextResponse.json({ success: true });
     }
 
@@ -90,6 +93,7 @@ export async function DELETE(request: NextRequest) {
       }
       await prisma.notification.deleteMany({ where: { id: body.id, userId: session.id } });
       invalidateCache(`notif:${session.id}`);
+      await emitUnreadCount(session.id);
       return NextResponse.json({ success: true });
     }
 
@@ -98,4 +102,9 @@ export async function DELETE(request: NextRequest) {
     console.error("Notifications DELETE error:", error);
     return NextResponse.json({ error: "Failed to delete notification" }, { status: 500 });
   }
+}
+
+async function emitUnreadCount(userId: string) {
+  const unreadCount = await prisma.notification.count({ where: { userId, isRead: false } });
+  await broadcastToUser(userId, "new_notification", { userId, unreadCount });
 }

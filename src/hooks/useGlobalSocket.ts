@@ -7,7 +7,7 @@ import { useChatStore } from "@/store/chatStore";
 import { useOnlineStore } from "@/store/onlineStore";
 import { useTypingStore } from "@/store/typingStore";
 import { cleanupChannel, openPrivateChannel } from "@/lib/realtime/client";
-import { PRESENCE_TOPIC, TYPING_TOPIC, userTopic } from "@/lib/realtime/topics";
+import { FEED_TOPIC, PRESENCE_TOPIC, TYPING_TOPIC, uploadTopic, userTopic } from "@/lib/realtime/topics";
 
 /**
  * Global realtime connection that runs in the dashboard layout.
@@ -209,4 +209,32 @@ export function useGlobalSocket(userId?: string) {
       void cleanupChannel(opened);
     };
   }, [userId, setOnlineUsers, addOnlineUser, removeOnlineUser]);
+
+  // ── Upload and feed updates ──
+  useEffect(() => {
+    if (!userId) return;
+
+    const uploadOpened = openPrivateChannel(uploadTopic(userId));
+    const feedOpened = openPrivateChannel(FEED_TOPIC);
+
+    uploadOpened?.channel
+      .on("broadcast", { event: "upload_completed" }, ({ payload }) => {
+        window.dispatchEvent(new CustomEvent("upload-completed", { detail: payload }));
+      })
+      .on("broadcast", { event: "upload_failed" }, ({ payload }) => {
+        window.dispatchEvent(new CustomEvent("upload-failed", { detail: payload }));
+      })
+      .subscribe();
+
+    feedOpened?.channel
+      .on("broadcast", { event: "feed_updated" }, ({ payload }) => {
+        window.dispatchEvent(new CustomEvent("feed-updated", { detail: payload }));
+      })
+      .subscribe();
+
+    return () => {
+      void cleanupChannel(uploadOpened);
+      void cleanupChannel(feedOpened);
+    };
+  }, [userId]);
 }

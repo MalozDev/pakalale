@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { uploadToCloudinary } from "@/lib/cloudinary";
 import { getSessionUser } from "@/lib/session";
+import { broadcast } from "@/lib/realtime/server";
+import { uploadTopic } from "@/lib/realtime/topics";
 
 export const maxDuration = 60; // Vercel: allow up to 60s for large uploads
 
@@ -9,11 +11,13 @@ export const maxDuration = 60; // Vercel: allow up to 60s for large uploads
  * Upload files to Cloudinary. Works on Vercel, Render, and standalone.
  */
 export async function POST(request: NextRequest) {
+  let sessionId: string | null = null;
   try {
     const session = await getSessionUser(request);
     if (!session) {
       return NextResponse.json({ error: "Not signed in" }, { status: 401 });
     }
+    sessionId = session.id;
 
     const contentLength = Number(request.headers.get("content-length"));
     if (Number.isFinite(contentLength) && contentLength > 52 * 1024 * 1024) {
@@ -93,6 +97,14 @@ export async function POST(request: NextRequest) {
       mimeType: file.type,
     });
 
+    // Broadcast upload completion
+    await broadcast(uploadTopic(sessionId!), "upload_completed", {
+      url: result.url,
+      publicId: result.publicId,
+      format: result.format,
+      resourceType: result.resourceType,
+    });
+
     return NextResponse.json({
       url: result.url,
       publicId: result.publicId,
@@ -102,6 +114,9 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     console.error("[Upload API] Error:", error);
     const message = error instanceof Error ? error.message : "Upload failed";
+    if (sessionId) {
+      await broadcast(uploadTopic(sessionId), "upload_failed", { message });
+    }
     return NextResponse.json({ error: message }, { status: 500 });
   }
 }

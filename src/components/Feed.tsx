@@ -401,6 +401,12 @@ export default function Feed({ authorId, afterComposer }: FeedProps) {
     }
   };
 
+  useEffect(() => {
+    const handleFeedUpdated = () => void refresh();
+    window.addEventListener("feed-updated", handleFeedUpdated);
+    return () => window.removeEventListener("feed-updated", handleFeedUpdated);
+  }, [refresh]);
+
   return (
     <div
       ref={scrollContainerRef}

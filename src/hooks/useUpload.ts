@@ -31,24 +31,38 @@ export function useUpload(options: UseUploadOptions = {}) {
         formData.append("folder", options.folder || "pakalale");
         formData.append("type", options.type || "auto");
 
-        // Simulate progress (Cloudinary doesn't support XHR progress via fetch)
-        const progressInterval = setInterval(() => {
-          setProgress((prev) => Math.min(prev + 10, 90));
-        }, 200);
-
-        const response = await fetch("/api/upload", {
-          method: "POST",
-          body: formData,
+        const result = await new Promise<UploadResult>((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open("POST", "/api/upload");
+          xhr.withCredentials = true;
+          xhr.upload.onprogress = (event) => {
+            if (!event.lengthComputable) return;
+            const percentage = Math.max(
+              0,
+              Math.min(100, Math.round((event.loaded / event.total) * 100))
+            );
+            setProgress(percentage);
+            window.dispatchEvent(
+              new CustomEvent("upload-progress", {
+                detail: { progress: percentage, fileName: file.name },
+              })
+            );
+          };
+          xhr.onload = () => {
+            try {
+              const body = JSON.parse(xhr.responseText) as UploadResult & {
+                error?: string;
+              };
+              if (xhr.status >= 200 && xhr.status < 300) resolve(body);
+              else reject(new Error(body.error || "Upload failed"));
+            } catch {
+              reject(new Error("Upload failed"));
+            }
+          };
+          xhr.onerror = () => reject(new Error("Upload failed"));
+          xhr.send(formData);
         });
 
-        clearInterval(progressInterval);
-
-        if (!response.ok) {
-          const data = await response.json();
-          throw new Error(data.error || "Upload failed");
-        }
-
-        const result: UploadResult = await response.json();
         setProgress(100);
         options.onSuccess?.(result);
         return result;
